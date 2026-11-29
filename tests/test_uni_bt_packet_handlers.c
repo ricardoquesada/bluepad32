@@ -948,8 +948,9 @@ TEST(bt_le_bonded_reconnect_respects_type_filter) {
         // Known Stadia VID/PID recovers the gamepad class without an advertisement CoD.
         uni_hid_device_set_vendor_id(d, 0x18d1);
         uni_hid_device_set_product_id(d, 0x9400);
-        uint8_t event[] = {HCI_EVENT_GATTSERVICE_META, 6, GATTSERVICE_SUBEVENT_HID_SERVICE_CONNECTED,
-                           0x22, 0, ERROR_CODE_SUCCESS, HID_PROTOCOL_MODE_REPORT, 1};
+        uint8_t event[] = {
+            HCI_EVENT_GATTSERVICE_META, 6, GATTSERVICE_SUBEVENT_HID_SERVICE_CONNECTED, 0x22, 0, ERROR_CODE_SUCCESS,
+            HID_PROTOCOL_MODE_REPORT,   1};
         uni_bt_le_on_hci_event_gattservice_meta(event, sizeof(event));
         EXPECT_EQ(UNI_BT_COD_MAJOR_PERIPHERAL | UNI_BT_COD_MINOR_GAMEPAD, d->cod);
         EXPECT_EQ(masks[i] == UNI_HID_DEVICE_TYPE_ALL ? 1 : 0, g_connected_count);
@@ -3892,6 +3893,7 @@ TEST(bt_service_custom_mappings_ac0f_and_ac06_roundtrip) {
         {offsetof(uni_gamepad_mappings_t, axis_y_inverted), 2},                                          // inverted > 1
         {offsetof(uni_gamepad_mappings_t, throttle), UNI_GAMEPAD_MAPPINGS_PEDAL_COUNT},                  // pedal >= 2
     };
+
     for (size_t i = 0; i < ARRAY_SIZE(k_bad_domain_cases); i++) {
         uni_gamepad_mappings_t bad_map = GAMEPAD_DEFAULT_MAPPINGS;
         ((uint8_t*)&bad_map)[k_bad_domain_cases[i].offset] = k_bad_domain_cases[i].bad_val;

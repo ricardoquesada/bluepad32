@@ -126,12 +126,14 @@ typedef struct sinput_instance_s {
     float accel_scale;
     float gyro_scale;
 } sinput_instance_t;
+
 _Static_assert(sizeof(sinput_instance_t) < HID_DEVICE_MAX_PARSER_DATA, "SInput instance too big");
 
 static sinput_instance_t* get_sinput_instance(uni_hid_device_t* d) {
     return (sinput_instance_t*)&d->parser_data[0];
 }
 
+// Forward-declared because on_pump() reschedules schedule_pump().
 static void schedule_pump(uni_hid_device_t* d, uint32_t delay_ms);
 
 static void on_pump(btstack_timer_source_t* ts) {

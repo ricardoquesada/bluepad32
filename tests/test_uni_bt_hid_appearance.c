@@ -7,6 +7,7 @@
         const uint8_t d[] = {__VA_ARGS__};                         \
         assert(uni_bt_hid_appearance(d, sizeof(d)) == (expected)); \
     } while (0)
+
 int main(void) {
     CHECK(0x3c2, 0x05, 1, 0x09, 2, 0xa1, 1, 0x09, 1, 0xa1, 0, 0xc0, 0xc0);
     CHECK(0x3c1, 0x05, 1, 0x09, 6, 0xa1, 1, 0xc0);
