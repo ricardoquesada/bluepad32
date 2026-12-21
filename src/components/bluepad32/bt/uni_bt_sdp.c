@@ -145,7 +145,7 @@ static bool sdp_accumulate_attribute_byte(const uint8_t* packet, uint16_t* out_a
  * @return `true` if `element` is a valid `DE_DES` whose encoded length equals `element_size`;
  *         `false` if `element` is `NULL`, empty, truncated, has trailing bytes, or is not `DE_DES`.
  */
-static bool sdp_des_iterator_init_safe(des_iterator_t* it, uint8_t* element, uint32_t element_size) {
+static bool sdp_des_iterator_init_safe(des_iterator_t* it, const uint8_t* element, uint32_t element_size) {
     // Reject NULL or zero-length buffers before calling de_get_len_safe(): de_get_len_safe(buf, 0)
     // returns 0, which would otherwise satisfy `0 == element_size` and fall through to
     // des_iterator_init(), dereferencing element[0] out of bounds.
@@ -157,7 +157,10 @@ static bool sdp_des_iterator_init_safe(des_iterator_t* it, uint8_t* element, uin
     if (de_get_len_safe(element, element_size) != element_size) {
         return false;
     }
-    return des_iterator_init(it, element);
+    // Cast away const for BTstack <= 1.8.3 where des_iterator_init() takes non-const uint8_t*
+    // (it never mutates the buffer; BTstack develop changed both des_iterator_init() and
+    // des_iterator_get_element() to const uint8_t*).
+    return des_iterator_init(it, (uint8_t*)element);
 }
 
 /**
@@ -214,7 +217,7 @@ static void parse_sdp_hid_descriptor_list(uint16_t attr_len) {
         if (des_iterator_get_type(&attribute_list_it) != DE_DES) {
             continue;
         }
-        uint8_t* des_element = des_iterator_get_element(&attribute_list_it);
+        const uint8_t* des_element = des_iterator_get_element(&attribute_list_it);
 
         des_iterator_t additional_des_it;
         if (!sdp_des_iterator_init_safe(&additional_des_it, des_element, des_element_len)) {
@@ -230,7 +233,7 @@ static void parse_sdp_hid_descriptor_list(uint16_t attr_len) {
             if (des_iterator_get_type(&additional_des_it) != DE_STRING) {
                 continue;
             }
-            uint8_t* element = des_iterator_get_element(&additional_des_it);
+            const uint8_t* element = des_iterator_get_element(&additional_des_it);
             const uint8_t* descriptor = de_get_string(element);
             if (descriptor == NULL) {
                 continue;
