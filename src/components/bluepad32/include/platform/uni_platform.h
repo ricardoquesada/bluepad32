@@ -59,7 +59,7 @@ struct uni_platform {
      * @param rssi Received Signal Strength Indicator (RSSI) measured in dBms. The higher (255) the better.
      * @return UNI_ERROR_SUCCESS if Bluepad32 should try to connect to it. Otherwise Bluepad32 will ignore it.
      */
-    uni_error_t (*on_device_discovered)(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi);
+    uni_error_t (*on_device_discovered)(bd_addr_t addr, const char* name, uint32_t cod, uint8_t rssi);
 
     /**
      * @brief When a device (controller) connects. But probably it is not ready to use.

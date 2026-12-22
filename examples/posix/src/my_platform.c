@@ -115,7 +115,7 @@ static void posix_on_init_complete(void) {
     uni_bt_start_scanning_and_autoconnect_unsafe();
 }
 
-static uni_error_t posix_on_device_discovered(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi) {
+static uni_error_t posix_on_device_discovered(bd_addr_t addr, const char* name, uint32_t cod, uint8_t rssi) {
     // You can filter discovered devices here. Return any value different from UNI_ERROR_SUCCESS.
     // @param addr: the Bluetooth address
     // @param name: could be NULL, could be zero-length, or might contain the name.

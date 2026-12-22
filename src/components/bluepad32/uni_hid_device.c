@@ -529,8 +529,11 @@ void uni_hid_device_setup(void) {
     allowed_device_types = val.u8 & UNI_HID_DEVICE_TYPE_ALL;
 
     for (int32_t i = 0; i < CONFIG_BLUEPAD32_MAX_DEVICES; i++) {
-        // Unlink any active rumble or parser-owned timers before zeroing the device slot
+        // Unlink any active device, rumble, or parser-owned timers before zeroing the device slot
         // so repeated calls to uni_hid_device_setup() cannot corrupt BTstack's timer list.
+        btstack_run_loop_remove_timer(&g_devices[i].connection_timer);
+        btstack_run_loop_remove_timer(&g_devices[i].inquiry_remote_name_timer);
+        btstack_run_loop_remove_timer(&g_devices[i].misc_button_delay_timer);
         uni_hid_parser_rumble_stop_timers(&g_devices[i]);
         if (g_devices[i].report_parser.deinit)
             g_devices[i].report_parser.deinit(&g_devices[i]);
@@ -555,6 +558,8 @@ uni_hid_device_t* uni_hid_device_create(bd_addr_t address) {
 
 uni_hid_device_t* uni_hid_device_create_virtual(uni_hid_device_t* parent) {
     if (!parent || !uni_virtual_device_is_enabled())
+        return NULL;
+    if (parent->child || uni_hid_device_is_virtual_device(parent))
         return NULL;
 
     int32_t i = get_free_device_idx();
@@ -623,7 +628,7 @@ uni_hid_device_t* uni_hid_device_get_instance_for_cid(uint16_t cid) {
 }
 
 uni_hid_device_t* uni_hid_device_get_instance_for_hids_cid(uint16_t cid) {
-    if (cid == 0)
+    if (cid == 0 || cid == 0xffff)
         return NULL;
     for (int i = 0; i < CONFIG_BLUEPAD32_MAX_DEVICES; i++) {
         if (g_devices[i].hids_cid == cid)
@@ -661,14 +666,11 @@ uni_hid_device_t* uni_hid_device_get_instance_for_idx(int32_t idx) {
 }
 
 int32_t uni_hid_device_get_idx_for_instance(const uni_hid_device_t* d) {
-    // "long" is likely to be 64-bit on 64-bit archs, and 32-bit on 32-bit archs.
-    // "int32_t" is always 32-bit.
-    // Pointer difference is ptrdiff_t, which is signed.
-    ptrdiff_t idx = d - &g_devices[0];
-
-    if (idx < 0 || idx >= CONFIG_BLUEPAD32_MAX_DEVICES)
-        return -1;
-    return (int32_t)idx;
+    for (int32_t i = 0; i < CONFIG_BLUEPAD32_MAX_DEVICES; i++) {
+        if (d == &g_devices[i])
+            return i;
+    }
+    return -1;
 }
 
 uni_hid_device_t* uni_hid_device_get_first_device_with_state(uni_bt_conn_state_t state) {
@@ -803,18 +805,22 @@ bool uni_hid_device_is_cod_supported(uint32_t cod) {
     const uint32_t minor_cod = cod & UNI_BT_COD_MINOR_MASK;
     const uint8_t types = uni_hid_device_get_allowed_types();
 
-    // Build the allowed minor CoD mask from the active device types.
+    // Bits 7..6 of minor_cod are independent bitflags (Keyboard / Pointing), while bits 5..2
+    // are an enumerated Peripheral subclass (Joystick=0x04, Gamepad=0x08, Remote=0x0C, Digitizer=0x14, ...).
     // Composite devices (such as Keyboard+Mouse 0x00C0) pass if any of their types is enabled.
     if (major_cod == UNI_BT_COD_MAJOR_PERIPHERAL) {
-        uint32_t allowed_minor_mask = 0;
-        if (types & UNI_HID_DEVICE_TYPE_GAMEPAD)
-            allowed_minor_mask |= (UNI_BT_COD_MINOR_GAMEPAD | UNI_BT_COD_MINOR_JOYSTICK);
-        if (types & UNI_HID_DEVICE_TYPE_MOUSE)
-            allowed_minor_mask |= UNI_BT_COD_MINOR_MICE;
-        if (types & UNI_HID_DEVICE_TYPE_KEYBOARD)
-            allowed_minor_mask |= UNI_BT_COD_MINOR_KEYBOARD;
+        const uint32_t sub_minor = minor_cod & ~UNI_BT_COD_MINOR_KEYBOARD_AND_MICE;
+        if ((types & UNI_HID_DEVICE_TYPE_GAMEPAD) &&
+            (sub_minor == UNI_BT_COD_MINOR_GAMEPAD || sub_minor == UNI_BT_COD_MINOR_JOYSTICK ||
+             sub_minor == UNI_BT_COD_MINOR_REMOTE_CONTROL)) {
+            return true;
+        }
+        if ((types & UNI_HID_DEVICE_TYPE_MOUSE) && (minor_cod & UNI_BT_COD_MINOR_MICE))
+            return true;
+        if ((types & UNI_HID_DEVICE_TYPE_KEYBOARD) && (minor_cod & UNI_BT_COD_MINOR_KEYBOARD))
+            return true;
 
-        return (minor_cod & allowed_minor_mask) != 0;
+        return false;
     }
 
     // Amazon Fire TV remote control uses CoD 0x00400408 (Audio/Video).
@@ -827,7 +833,7 @@ bool uni_hid_device_is_cod_supported(uint32_t cod) {
     return false;
 }
 
-uni_error_t uni_hid_device_on_device_discovered(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi) {
+uni_error_t uni_hid_device_on_device_discovered(bd_addr_t addr, const char* name, uint32_t cod, uint8_t rssi) {
     if (!uni_bt_allowlist_is_allowed_addr(addr)) {
         loge("Ignoring device, not in allow-list: %s\n", bd_addr_to_str(addr));
         return UNI_ERROR_IGNORE_DEVICE;
@@ -841,7 +847,7 @@ uni_error_t uni_hid_device_on_device_discovered(bd_addr_t addr, const char* name
 
     // Reject unsupported or disabled HID device types before calling the platform callback.
     if (!uni_hid_device_is_cod_supported(cod)) {
-        logd("Unsupported Class of Device: %#x\n", cod);
+        logd("Unsupported Class of Device: %#x\n", (unsigned int)cod);
         return UNI_ERROR_IGNORE_DEVICE;
     }
 
@@ -983,12 +989,17 @@ void uni_hid_device_disconnect(uni_hid_device_t* d) {
     // Cleanup
     if (!uni_hid_device_is_virtual_device(d)) {
         type = gap_get_connection_type(d->conn.handle);
-        if (IS_ENABLED(UNI_ENABLE_BLE) && type == GAP_CONNECTION_LE)
+        if (IS_ENABLED(UNI_ENABLE_BLE) && type == GAP_CONNECTION_LE) {
             uni_bt_le_disconnect(d);
-        else if (IS_ENABLED(UNI_ENABLE_BREDR) && type == GAP_CONNECTION_ACL)
+        }
+#if UNI_ENABLE_BREDR
+        else if (IS_ENABLED(UNI_ENABLE_BREDR) && type == GAP_CONNECTION_ACL) {
             uni_bt_bredr_disconnect(d);
-        else
+        }
+#endif
+        else {
             loge("uni_hid_device_disconnect: Unknown GAP connection type: %d\n", type);
+        }
     }
 
     // Close possible open connections
@@ -997,6 +1008,7 @@ void uni_hid_device_disconnect(uni_hid_device_t* d) {
     // Disconnected, so no longer needs the timers
     btstack_run_loop_remove_timer(&d->connection_timer);
     btstack_run_loop_remove_timer(&d->inquiry_remote_name_timer);
+    btstack_run_loop_remove_timer(&d->misc_button_delay_timer);
     uni_hid_parser_rumble_stop_timers(d);
     // Allow custom BLE GATT parsers (e.g., Switch 2 and Steam Triton) to unregister
     // GATT notification listeners and stop parser-owned timers stored in parser_data[]
@@ -1208,13 +1220,27 @@ void uni_hid_device_send_report(uni_hid_device_t* d, uint16_t cid, const uint8_t
         loge("Send report: Invalid device\n");
         return;
     }
-    if (cid <= 0) {
+    if (cid == 0) {
         loge("Send report: Invalid cid: %d\n", cid);
         return;
     }
 
-    if (!report || len <= 0) {
+    if (!report || len == 0) {
         loge("Send report: Invalid report\n");
+        return;
+    }
+
+    // Preserve strict FIFO ordering: if earlier packets are already queued, append this packet
+    // behind them instead of letting it bypass queued packets via an immediate l2cap_send().
+    if (!uni_circular_buffer_is_empty(&d->outgoing_buffer)) {
+        if (len > HID_MAX_OUTGOING_REPORT_LEN) {
+            loge("ERROR: outgoing buffer: report is too big %d\n", len);
+            return;
+        }
+        if (uni_circular_buffer_put(&d->outgoing_buffer, (int16_t)cid, report, len) != UNI_CIRCULAR_BUFFER_ERROR_OK) {
+            loge("ERROR: circular buffer full. Cannot queue report\n");
+        }
+        l2cap_request_can_send_now_event(cid);
         return;
     }
 
@@ -1225,13 +1251,11 @@ void uni_hid_device_send_report(uni_hid_device_t* d, uint16_t cid, const uint8_t
             loge("ERROR: outgoing buffer: report is too big %d\n", len);
             return;
         }
-        if (uni_circular_buffer_put(&d->outgoing_buffer, cid, report, len) != 0) {
+        if (uni_circular_buffer_put(&d->outgoing_buffer, (int16_t)cid, report, len) != UNI_CIRCULAR_BUFFER_ERROR_OK) {
             loge("ERROR: circular buffer full. Cannot queue report\n");
         }
+        l2cap_request_can_send_now_event(cid);
     }
-    // Even, if it can send the report, trigger a "can send now event" in case a report was queued.
-    // TODO: Is this really needed?
-    l2cap_request_can_send_now_event(cid);
 }
 
 // Sends an interrupt-report. If it can't, it will queue it and try again later.
@@ -1253,7 +1277,7 @@ void uni_hid_device_send_ctrl_report(uni_hid_device_t* d, const uint8_t* report,
     uni_hid_device_send_report(d, d->conn.control_cid, report, len);
 }
 
-// Send the reports that are already queued. Uses the "intr" channel.
+// Send the reports that are already queued in strict FIFO order.
 void uni_hid_device_send_queued_reports(uni_hid_device_t* d) {
     if (d == NULL) {
         loge("Invalid device\n");
@@ -1265,14 +1289,31 @@ void uni_hid_device_send_queued_reports(uni_hid_device_t* d) {
         return;
     }
 
+    int16_t saved_head = d->outgoing_buffer.head_idx;
     uint8_t data[HID_MAX_OUTGOING_REPORT_LEN];
-    int data_len;
-    int16_t cid;
+    int data_len = 0;
+    int16_t cid = 0;
     if (uni_circular_buffer_get(&d->outgoing_buffer, &cid, data, &data_len) != UNI_CIRCULAR_BUFFER_ERROR_OK) {
         loge("ERROR: could not get buffer from circular buffer.\n");
         return;
     }
-    uni_hid_device_send_report(d, cid, data, (uint16_t)data_len);
+    if (cid <= 0 || data_len <= 0 || data_len > HID_MAX_OUTGOING_REPORT_LEN) {
+        loge("ERROR: invalid queued report (cid=%d, len=%d)\n", cid, data_len);
+        return;
+    }
+
+    int err = l2cap_send((uint16_t)cid, data, (uint16_t)data_len);
+    if (err != 0) {
+        // Restore head_idx so the unsent packet remains at the front of the FIFO queue.
+        logd("Could not send queued report (error=0x%04x). Keeping at head of queue\n", err);
+        d->outgoing_buffer.head_idx = saved_head;
+        l2cap_request_can_send_now_event((uint16_t)cid);
+        return;
+    }
+
+    if (!uni_circular_buffer_is_empty(&d->outgoing_buffer)) {
+        l2cap_request_can_send_now_event((uint16_t)cid);
+    }
 }
 
 bool uni_hid_device_does_require_hid_descriptor(const uni_hid_device_t* d) {
@@ -1292,8 +1333,8 @@ bool uni_hid_device_is_mouse(const uni_hid_device_t* d) {
         return false;
     }
 
-    uint32_t mouse_cod = UNI_BT_COD_MAJOR_PERIPHERAL | UNI_BT_COD_MINOR_MICE;
-    return (d->cod & mouse_cod) == mouse_cod;
+    return ((d->cod & UNI_BT_COD_MAJOR_MASK) == UNI_BT_COD_MAJOR_PERIPHERAL) &&
+           ((d->cod & UNI_BT_COD_MINOR_MASK & UNI_BT_COD_MINOR_MICE) != 0);
 }
 
 bool uni_hid_device_is_keyboard(const uni_hid_device_t* d) {
@@ -1301,8 +1342,9 @@ bool uni_hid_device_is_keyboard(const uni_hid_device_t* d) {
         loge("uni_hid_device_is_keyboard: failed, device is NULL\n");
         return false;
     }
-    uint32_t keyboard_cod = UNI_BT_COD_MAJOR_PERIPHERAL | UNI_BT_COD_MINOR_KEYBOARD;
-    return (d->cod & keyboard_cod) == keyboard_cod;
+
+    return ((d->cod & UNI_BT_COD_MAJOR_MASK) == UNI_BT_COD_MAJOR_PERIPHERAL) &&
+           ((d->cod & UNI_BT_COD_MINOR_MASK & UNI_BT_COD_MINOR_KEYBOARD) != 0);
 }
 
 bool uni_hid_device_is_gamepad(const uni_hid_device_t* d) {
@@ -1310,9 +1352,17 @@ bool uni_hid_device_is_gamepad(const uni_hid_device_t* d) {
         loge("uni_hid_device_is_gamepad: failed, device is NULL\n");
         return false;
     }
-    // If it is a gamepad or a joystick, then we treat it as a gamepad
-    uint32_t gamepad_cod = UNI_BT_COD_MINOR_GAMEPAD | UNI_BT_COD_MINOR_JOYSTICK;
-    return (d->cod & UNI_BT_COD_MAJOR_PERIPHERAL) && (d->cod & gamepad_cod);
+
+    // Amazon Fire TV remote control uses CoD 0x00400408 (Audio/Video).
+    if (d->cod == 0x400408)
+        return true;
+
+    // Bits 5..2 of the Peripheral minor class are an enumerated subclass, not bitflags.
+    // Match Joystick (0x04), Gamepad (0x08), and Remote Control (0x0C), excluding Digitizer/Card Reader/Pen.
+    const uint32_t sub_minor = d->cod & (UNI_BT_COD_MINOR_MASK & ~UNI_BT_COD_MINOR_KEYBOARD_AND_MICE);
+    return ((d->cod & UNI_BT_COD_MAJOR_MASK) == UNI_BT_COD_MAJOR_PERIPHERAL) &&
+           (sub_minor == UNI_BT_COD_MINOR_GAMEPAD || sub_minor == UNI_BT_COD_MINOR_JOYSTICK ||
+            sub_minor == UNI_BT_COD_MINOR_REMOTE_CONTROL);
 }
 
 bool uni_hid_device_is_virtual_device(const uni_hid_device_t* d) {

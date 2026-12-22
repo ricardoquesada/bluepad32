@@ -50,7 +50,7 @@ static const hci_transport_t dummy_transport = {
 };
 
 // Minimal Platform Implementation
-static uni_error_t my_on_device_discovered(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi) {
+static uni_error_t my_on_device_discovered(bd_addr_t addr, const char* name, uint32_t cod, uint8_t rssi) {
     (void)addr;
     (void)name;
     (void)cod;
@@ -1146,7 +1146,7 @@ TEST(cod_filtering) {
 static int g_test_platform_discovered_calls = 0;
 static uni_error_t g_test_platform_discovered_ret = UNI_ERROR_SUCCESS;
 
-static uni_error_t counting_on_device_discovered(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi) {
+static uni_error_t counting_on_device_discovered(bd_addr_t addr, const char* name, uint32_t cod, uint8_t rssi) {
     (void)addr;
     (void)name;
     (void)cod;
@@ -1239,21 +1239,18 @@ TEST(hid_device_allowed_types_filtering_and_discovery_prefilter) {
 
     uni_hid_device_set_allowed_types(UNI_HID_DEVICE_TYPE_GAMEPAD);
     // Core rejects disabled types before it calls platform->on_device_discovered:
-    EXPECT_EQ(uni_hid_device_on_device_discovered(test_addr, "Mouse", (uint16_t)kCodMouse, 210),
-              UNI_ERROR_IGNORE_DEVICE);
+    EXPECT_EQ(uni_hid_device_on_device_discovered(test_addr, "Mouse", kCodMouse, 210), UNI_ERROR_IGNORE_DEVICE);
     EXPECT_EQ(g_test_platform_discovered_calls, 0);
-    EXPECT_EQ(uni_hid_device_on_device_discovered(test_addr, "Keyboard", (uint16_t)kCodKeyboard, 210),
-              UNI_ERROR_IGNORE_DEVICE);
+    EXPECT_EQ(uni_hid_device_on_device_discovered(test_addr, "Keyboard", kCodKeyboard, 210), UNI_ERROR_IGNORE_DEVICE);
     EXPECT_EQ(g_test_platform_discovered_calls, 0);
 
     // Core accepts enabled types and calls platform->on_device_discovered:
-    EXPECT_EQ(uni_hid_device_on_device_discovered(test_addr, "Gamepad", (uint16_t)kCodGamepad, 210), UNI_ERROR_SUCCESS);
+    EXPECT_EQ(uni_hid_device_on_device_discovered(test_addr, "Gamepad", kCodGamepad, 210), UNI_ERROR_SUCCESS);
     EXPECT_EQ(g_test_platform_discovered_calls, 1);
 
     // Platform callback can still reject an enabled type:
     g_test_platform_discovered_ret = UNI_ERROR_IGNORE_DEVICE;
-    EXPECT_EQ(uni_hid_device_on_device_discovered(test_addr, "Gamepad", (uint16_t)kCodGamepad, 210),
-              UNI_ERROR_IGNORE_DEVICE);
+    EXPECT_EQ(uni_hid_device_on_device_discovered(test_addr, "Gamepad", kCodGamepad, 210), UNI_ERROR_IGNORE_DEVICE);
     EXPECT_EQ(g_test_platform_discovered_calls, 2);
 
     my_platform.on_device_discovered = my_on_device_discovered;
@@ -1265,6 +1262,149 @@ TEST(hid_device_allowed_types_filtering_and_discovery_prefilter) {
     saved_impl->delete_tag(saved_ctx, tag_hid);
     uni_hid_device_setup();
     EXPECT_EQ(uni_hid_device_get_allowed_types(), UNI_HID_DEVICE_TYPE_ALL);
+    printf("PASS\n");
+}
+
+static uint32_t g_last_discovered_cod = 0;
+
+static uni_error_t capture_cod_on_device_discovered(bd_addr_t addr, const char* name, uint32_t cod, uint8_t rssi) {
+    (void)addr;
+    (void)name;
+    (void)rssi;
+    g_last_discovered_cod = cod;
+    return UNI_ERROR_SUCCESS;
+}
+
+TEST(cod_24bit_firetv_and_device_class_masks) {
+    printf("Testing 24-bit CoD discovery and is_mouse/is_keyboard/is_gamepad masks...\n");
+    const uint32_t kCodFireTv = 0x00400408;
+    bd_addr_t addr = {0x70, 0x01, 0x02, 0x03, 0x04, 0x05};
+
+    // 1. 24-bit Fire TV CoD (0x00400408) must NOT be truncated to 16 bits in uni_hid_device_on_device_discovered().
+    uni_hid_device_set_allowed_types(UNI_HID_DEVICE_TYPE_GAMEPAD);
+    my_platform.on_device_discovered = capture_cod_on_device_discovered;
+    g_last_discovered_cod = 0;
+    EXPECT_EQ(uni_hid_device_on_device_discovered(addr, "Fire TV Remote", kCodFireTv, 220), UNI_ERROR_SUCCESS);
+    EXPECT_EQ(g_last_discovered_cod, kCodFireTv);
+
+    uni_hid_device_set_allowed_types(UNI_HID_DEVICE_TYPE_MOUSE);
+    EXPECT_EQ(uni_hid_device_on_device_discovered(addr, "Fire TV Remote", kCodFireTv, 220), UNI_ERROR_IGNORE_DEVICE);
+    my_platform.on_device_discovered = my_on_device_discovered;
+    uni_hid_device_set_allowed_types(UNI_HID_DEVICE_TYPE_ALL);
+
+    // 2. is_mouse / is_keyboard / is_gamepad must strictly mask Major class against UNI_BT_COD_MAJOR_MASK.
+    uni_hid_device_t d;
+    uni_hid_device_init(&d);
+
+    // Non-peripheral Major classes with overlapping peripheral bit patterns must return false:
+    // 0x0700 (Wearable = 0b00111 << 8) has bits 0x0500 set!
+    uni_hid_device_set_cod(&d, 0x000780);  // Wearable + mouse minor bit
+    EXPECT_FALSE(uni_hid_device_is_mouse(&d));
+    uni_hid_device_set_cod(&d, 0x000740);  // Wearable + keyboard minor bit
+    EXPECT_FALSE(uni_hid_device_is_keyboard(&d));
+    uni_hid_device_set_cod(&d, 0x000708);  // Wearable + gamepad minor bit
+    EXPECT_FALSE(uni_hid_device_is_gamepad(&d));
+    uni_hid_device_set_cod(&d, 0x000108);  // Computer (0x0100) + gamepad minor bit
+    EXPECT_FALSE(uni_hid_device_is_gamepad(&d));
+    uni_hid_device_set_cod(&d, 0x000408);  // Audio/Video (non-FireTV) + gamepad minor bit
+    EXPECT_FALSE(uni_hid_device_is_gamepad(&d));
+
+    // Non-gamepad enumerated Peripheral subclasses (bits 5..2) must not match gamepad/joystick:
+    uni_hid_device_set_cod(&d, UNI_BT_COD_MAJOR_PERIPHERAL | 0x14);  // Digitizer tablet
+    EXPECT_FALSE(uni_hid_device_is_gamepad(&d));
+    EXPECT_FALSE(uni_hid_device_is_cod_supported(d.cod));
+    uni_hid_device_set_cod(&d, UNI_BT_COD_MAJOR_PERIPHERAL | 0x18);  // Card reader
+    EXPECT_FALSE(uni_hid_device_is_gamepad(&d));
+    EXPECT_FALSE(uni_hid_device_is_cod_supported(d.cod));
+    uni_hid_device_set_cod(&d, UNI_BT_COD_MAJOR_PERIPHERAL | 0x1C);  // Digital pen
+    EXPECT_FALSE(uni_hid_device_is_gamepad(&d));
+    EXPECT_FALSE(uni_hid_device_is_cod_supported(d.cod));
+
+    // Valid Peripheral CoDs and Amazon Fire TV remote:
+    uni_hid_device_set_cod(&d, UNI_BT_COD_MAJOR_PERIPHERAL | UNI_BT_COD_MINOR_MICE);
+    EXPECT_TRUE(uni_hid_device_is_mouse(&d));
+    EXPECT_FALSE(uni_hid_device_is_keyboard(&d));
+    EXPECT_FALSE(uni_hid_device_is_gamepad(&d));
+
+    uni_hid_device_set_cod(&d, UNI_BT_COD_MAJOR_PERIPHERAL | UNI_BT_COD_MINOR_KEYBOARD);
+    EXPECT_TRUE(uni_hid_device_is_keyboard(&d));
+    EXPECT_FALSE(uni_hid_device_is_mouse(&d));
+
+    uni_hid_device_set_cod(&d, UNI_BT_COD_MAJOR_PERIPHERAL | UNI_BT_COD_MINOR_GAMEPAD);
+    EXPECT_TRUE(uni_hid_device_is_gamepad(&d));
+
+    uni_hid_device_set_cod(&d, UNI_BT_COD_MAJOR_PERIPHERAL | UNI_BT_COD_MINOR_JOYSTICK);
+    EXPECT_TRUE(uni_hid_device_is_gamepad(&d));
+
+    uni_hid_device_set_cod(&d, kCodFireTv);
+    EXPECT_TRUE(uni_hid_device_is_gamepad(&d));
+    printf("PASS\n");
+}
+
+TEST(device_idx_hids_cid_virtual_timers_fifo_and_property) {
+    printf("Testing get_idx, hids_cid(0xffff), virtual guards, setup timers, FIFO send, and property bounds...\n");
+    btstack_run_loop_base_timers = NULL;
+    uni_hid_device_setup();
+
+    // 1. get_idx_for_instance with NULL and non-member pointer (zero pointer-subtraction UB).
+    EXPECT_EQ(uni_hid_device_get_idx_for_instance(NULL), -1);
+    uni_hid_device_t stack_dev;
+    uni_hid_device_init(&stack_dev);
+    EXPECT_EQ(uni_hid_device_get_idx_for_instance(&stack_dev), -1);
+    EXPECT_EQ(uni_hid_device_get_idx_for_instance(uni_hid_device_get_instance_for_idx(0)), 0);
+
+    // 2. get_instance_for_hids_cid rejects sentinel 0xffff and 0.
+    EXPECT_TRUE(uni_hid_device_get_instance_for_hids_cid(0) == NULL);
+    EXPECT_TRUE(uni_hid_device_get_instance_for_hids_cid(0xffff) == NULL);
+
+    bd_addr_t addr = {0x71, 0x01, 0x02, 0x03, 0x04, 0x05};
+    uni_hid_device_t* d = uni_hid_device_create(addr);
+    ASSERT_TRUE(d != NULL);
+    d->hids_cid = 0x0042;
+    EXPECT_TRUE(uni_hid_device_get_instance_for_hids_cid(0x0042) == d);
+    EXPECT_TRUE(uni_hid_device_get_instance_for_hids_cid(0xffff) == NULL);
+
+    // 3. create_virtual rejects duplicate virtual child and nested virtual-of-virtual.
+    uni_virtual_device_set_enabled(true);
+    uni_hid_device_t* child = uni_hid_device_create_virtual(d);
+    ASSERT_TRUE(child != NULL);
+    EXPECT_TRUE(uni_hid_device_create_virtual(d) == NULL);
+    EXPECT_TRUE(uni_hid_device_create_virtual(child) == NULL);
+
+    // 4. uni_hid_device_send_report preserves FIFO order when outgoing_buffer is non-empty.
+    uint8_t p1[2] = {0x11, 0x01};
+    uint8_t p2[2] = {0x22, 0x02};
+    uni_circular_buffer_reset(&d->outgoing_buffer);
+    EXPECT_EQ(uni_circular_buffer_put(&d->outgoing_buffer, 0x0041, p1, sizeof(p1)), UNI_CIRCULAR_BUFFER_ERROR_OK);
+    uni_hid_device_send_report(d, 0x0041, p2, sizeof(p2));
+    int16_t out_cid = 0;
+    uint8_t out_buf[16] = {0};
+    int out_len = 0;
+    ASSERT_EQ(uni_circular_buffer_get(&d->outgoing_buffer, &out_cid, out_buf, &out_len), UNI_CIRCULAR_BUFFER_ERROR_OK);
+    EXPECT_EQ(out_len, 2);
+    EXPECT_EQ(out_buf[0], 0x11);
+    ASSERT_EQ(uni_circular_buffer_get(&d->outgoing_buffer, &out_cid, out_buf, &out_len), UNI_CIRCULAR_BUFFER_ERROR_OK);
+    EXPECT_EQ(out_len, 2);
+    EXPECT_EQ(out_buf[0], 0x22);
+    EXPECT_EQ(uni_circular_buffer_is_empty(&d->outgoing_buffer), 1);
+
+    // 5. uni_hid_device_setup() unlinks connection_timer, inquiry_remote_name_timer, and misc_button_delay_timer.
+    btstack_run_loop_set_timer_handler(&d->inquiry_remote_name_timer, dummy_timer_handler);
+    btstack_run_loop_set_timer(&d->inquiry_remote_name_timer, 1000);
+    btstack_run_loop_add_timer(&d->inquiry_remote_name_timer);
+    btstack_run_loop_set_timer_handler(&d->misc_button_delay_timer, dummy_timer_handler);
+    btstack_run_loop_set_timer(&d->misc_button_delay_timer, 1000);
+    btstack_run_loop_add_timer(&d->misc_button_delay_timer);
+
+    uni_hid_device_setup();
+    EXPECT_TRUE(btstack_run_loop_base_timers == NULL);
+
+    // 6. uni_property rejects negative / >= UNI_PROPERTY_IDX_COUNT indices safely and dump_all skips gaps.
+    uni_property_value_t neg_val = uni_property_get((uni_property_idx_t)-1);
+    EXPECT_EQ(neg_val.u32, 0);
+    uni_property_value_t oob_val = uni_property_get(UNI_PROPERTY_IDX_COUNT);
+    EXPECT_EQ(oob_val.u32, 0);
+    uni_property_dump_all();
     printf("PASS\n");
 }
 
@@ -1309,6 +1449,8 @@ int main(int argc, char** argv) {
     RUN_TEST(device_pool_exhaustion_and_null_guards);
     RUN_TEST(cod_filtering);
     RUN_TEST(hid_device_allowed_types_filtering_and_discovery_prefilter);
+    RUN_TEST(cod_24bit_firetv_and_device_class_masks);
+    RUN_TEST(device_idx_hids_cid_virtual_timers_fifo_and_property);
 
     return test_summary();
 }

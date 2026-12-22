@@ -58,7 +58,7 @@ static void my_platform_on_init_complete(void) {
         uni_bt_list_keys_unsafe();
 }
 
-static uni_error_t my_platform_on_device_discovered(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi) {
+static uni_error_t my_platform_on_device_discovered(bd_addr_t addr, const char* name, uint32_t cod, uint8_t rssi) {
     // You can filter discovered devices here.
     // Just return any value different from UNI_ERROR_SUCCESS;
     // @param addr: the Bluetooth address

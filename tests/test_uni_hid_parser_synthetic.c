@@ -105,7 +105,7 @@ static void mock_platform_init(int argc, const char** argv) {
 
 static void mock_platform_on_init_complete(void) {}
 
-static uni_error_t mock_platform_on_device_discovered(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi) {
+static uni_error_t mock_platform_on_device_discovered(bd_addr_t addr, const char* name, uint32_t cod, uint8_t rssi) {
     (void)addr;
     ARG_UNUSED(name);
     ARG_UNUSED(cod);
@@ -3021,7 +3021,9 @@ TEST(parser_sinput_haptics_erm) {
     // 1. Rumble-capable device: start sends haptic type 2 (left = strong, right = weak), the duration timer stops it.
     setup_synthetic_device(&d, 0x2e8a, 0x10c6);
     d.conn.protocol = UNI_BT_CONN_PROTOCOL_BLE;
+    d.conn.handle = 0x0040;
     d.hids_cid = 1;
+    d.report_parser.setup(&d);
     g_mock_hids_write_status = ERROR_CODE_SUCCESS;
     sinput_feed_features(&d, UNI_SINPUT_CAPS0_RUMBLE, 0, 0);
     g_mock_hids_write_calls = 0;
@@ -3055,11 +3057,14 @@ TEST(parser_sinput_haptics_erm) {
     EXPECT_EQ(memcmp(g_mock_hids_last_report, strong_only, sizeof(strong_only)), 0);
     d.report_parser.play_dual_rumble(&d, 0, 0, 0, 0);  // cancel
     sinput_pump(&d);
+    d.report_parser.deinit(&d);
 
     // 3. A device without the rumble capability gets no haptic command.
     setup_synthetic_device(&d, 0x2e8a, 0x10c6);
     d.conn.protocol = UNI_BT_CONN_PROTOCOL_BLE;
+    d.conn.handle = 0x0040;
     d.hids_cid = 1;
+    d.report_parser.setup(&d);
     sinput_feed_features(&d, UNI_SINPUT_CAPS0_PLAYER_LEDS, 0, 0);
     sinput_pump(&d);
     g_mock_hids_write_calls = 0;
@@ -3067,6 +3072,7 @@ TEST(parser_sinput_haptics_erm) {
     sinput_pump(&d);
     EXPECT_EQ(g_mock_hids_write_calls, 0);
     EXPECT_EQ(d.rumble.state, UNI_RUMBLE_STATE_DISABLED);
+    d.report_parser.deinit(&d);
 }
 
 static bool timer_linked_for(const void* context) {
@@ -3079,9 +3085,15 @@ static bool timer_linked_for(const void* context) {
 
 TEST(parser_sinput_deinit_unlinks_timers) {
     uni_hid_device_t d;
-    // setup() queues the feature request (pump timer) and arms the feature timeout: both are linked.
+    // Synthetic device (UNI_BT_CONN_HANDLE_INVALID) must NOT link timers into BTstack.
     setup_synthetic_device(&d, 0x2e8a, 0x10c6);
     ASSERT_TRUE(d.report_parser.deinit != NULL);
+    EXPECT_FALSE(timer_linked_for(&d));
+
+    // With a live connection handle, setup() queues the feature request (pump timer) and
+    // arms the feature timeout: both are linked.
+    d.conn.handle = 0x0040;
+    d.report_parser.setup(&d);
     EXPECT_TRUE(timer_linked_for(&d));
 
     // deinit() must unlink them before the device slot is zeroed.
@@ -3944,7 +3956,9 @@ TEST(ble_parsers_hids_write_report_uses_parser_data_buffer) {
     uni_hid_device_t d_sinput;
     setup_synthetic_device(&d_sinput, 0x2e8a, 0x10c6);
     d_sinput.conn.protocol = UNI_BT_CONN_PROTOCOL_BLE;
+    d_sinput.conn.handle = 0x0040;
     d_sinput.hids_cid = 1;
+    d_sinput.report_parser.setup(&d_sinput);
     g_mock_hids_write_status = ERROR_CODE_SUCCESS;
     g_mock_hids_last_report_ptr = NULL;
     sinput_feed_features(&d_sinput, UNI_SINPUT_CAPS0_RUMBLE, 0, 0);
@@ -4061,6 +4075,447 @@ TEST(ble_parsers_hids_write_report_uses_parser_data_buffer) {
     g_mock_hids_write_status = ERROR_CODE_SUCCESS;
 }
 
+TEST(parser_generic_ry_keyboard_kb_none_mouse_wheel_ds3_bounds) {
+    uni_hid_device_t d;
+
+    // 1. Generic parser HID_USAGE_AXIS_RY uses process_axis (-512..511), not process_pedal (0..1023).
+    setup_synthetic_device(&d, 0x0a5c, 0x4502);
+    ASSERT_EQ(CONTROLLER_TYPE_GenericController, d.controller_type);
+    hid_globals_t axis_g = {.logical_minimum = 0, .logical_maximum = 255, .report_size = 8, .report_count = 1};
+    d.report_parser.init_report(&d);
+    d.report_parser.parse_usage(&d, &axis_g, HID_USAGE_PAGE_GENERIC_DESKTOP, HID_USAGE_AXIS_RY, 0);
+    EXPECT_EQ(-512, d.controller.gamepad.axis_ry);
+    d.report_parser.parse_usage(&d, &axis_g, HID_USAGE_PAGE_GENERIC_DESKTOP, HID_USAGE_AXIS_RY, 128);
+    EXPECT_EQ(0, d.controller.gamepad.axis_ry);
+    d.report_parser.parse_usage(&d, &axis_g, HID_USAGE_PAGE_GENERIC_DESKTOP, HID_USAGE_AXIS_RY, 255);
+    EXPECT_EQ(508, d.controller.gamepad.axis_ry);
+
+    // 2. Keyboard parser ignores HID_USAGE_KB_NONE (0x00) so empty array slots do not pollute pressed_keys[].
+    setup_synthetic_device_with_cod(&d, 0x05ac, 0x022c, UNI_BT_COD_MAJOR_PERIPHERAL | UNI_BT_COD_MINOR_KEYBOARD);
+    ASSERT_EQ(CONTROLLER_TYPE_GenericKeyboard, d.controller_type);
+    d.report_parser.init_report(&d);
+    d.report_parser.parse_usage(&d, &axis_g, HID_USAGE_PAGE_KEYBOARD_KEYPAD, HID_USAGE_KB_NONE, 1);
+    d.report_parser.parse_usage(&d, &axis_g, HID_USAGE_PAGE_KEYBOARD_KEYPAD, HID_USAGE_KB_A, 1);
+    EXPECT_EQ(HID_USAGE_KB_A, d.controller.keyboard.pressed_keys[0]);
+    EXPECT_EQ(0, d.controller.keyboard.pressed_keys[1]);
+
+    // 3. Mouse parser clamps scroll_wheel to [INT8_MIN, INT8_MAX] before narrowing to int8_t.
+    setup_synthetic_device_with_cod(&d, 0x05ac, 0x0304, UNI_BT_COD_MAJOR_PERIPHERAL | UNI_BT_COD_MINOR_MICE);
+    ASSERT_EQ(CONTROLLER_TYPE_GenericMouse, d.controller_type);
+    d.report_parser.init_report(&d);
+    d.report_parser.parse_usage(&d, &axis_g, HID_USAGE_PAGE_GENERIC_DESKTOP, HID_USAGE_WHEEL, 500);
+    EXPECT_EQ(INT8_MAX, d.controller.mouse.scroll_wheel);
+    d.report_parser.parse_usage(&d, &axis_g, HID_USAGE_PAGE_GENERIC_DESKTOP, HID_USAGE_WHEEL, -500);
+    EXPECT_EQ(INT8_MIN, d.controller.mouse.scroll_wheel);
+
+    // 4. DS3 rejects 30-byte report (byte 30 is battery_status) and accepts 31-byte report.
+    setup_synthetic_device(&d, 0x054c, 0x0268);
+    ASSERT_EQ(CONTROLLER_TYPE_PS3Controller, d.controller_type);
+    uint8_t* ds3_30 = (uint8_t*)malloc(30);
+    ASSERT_NE(NULL, ds3_30);
+    memset(ds3_30, 0, 30);
+    ds3_30[0] = 0x01;
+    ds3_30[2] = 0x10;  // DPAD_UP
+    feed_input_report(&d, ds3_30, 30);
+    EXPECT_EQ(0, d.controller.gamepad.dpad);
+    free(ds3_30);
+
+    uint8_t* ds3_31 = (uint8_t*)malloc(31);
+    ASSERT_NE(NULL, ds3_31);
+    memset(ds3_31, 0, 31);
+    ds3_31[0] = 0x01;
+    ds3_31[2] = 0x10;  // DPAD_UP
+    ds3_31[30] = 0x05;
+    feed_input_report(&d, ds3_31, 31);
+    EXPECT_EQ(DPAD_UP, d.controller.gamepad.dpad);
+    EXPECT_EQ(255, d.controller.battery);
+    free(ds3_31);
+}
+
+TEST(parser_switch_spi_high_addr_and_fsm_watchdog) {
+    uni_hid_device_t d;
+    setup_synthetic_device(&d, 0x057e, 0x2009);
+    ASSERT_EQ(CONTROLLER_TYPE_SwitchProController, d.controller_type);
+    EXPECT_TRUE(timer_linked_for(&d));
+
+    uint8_t r21[48];
+    memset(r21, 0, sizeof(r21));
+    r21[0] = 0x21;
+    r21[13] = 0x80;  // ack
+    r21[17] = 0x03;  // Pro
+
+    // Step 1: DEV_INFO -> READ_FACTORY_STICK_CALIBRATION
+    r21[14] = 0x02;
+    feed_input_report(&d, r21, sizeof(r21));
+    EXPECT_TRUE(timer_linked_for(&d));
+
+    // Step 2: SPI flash read with high bit 31 set (addr = 0x8000603d) must not trigger shift UB.
+    r21[14] = 0x10;
+    r21[15] = 0x3d;
+    r21[16] = 0x60;
+    r21[17] = 0x00;
+    r21[18] = 0x80;  // high bit set!
+    r21[19] = 0x00;  // mem_len = 0
+    feed_input_report(&d, r21, sizeof(r21));
+    EXPECT_TRUE(timer_linked_for(&d));
+
+    // Walk remaining FSM steps up to STATE_UPDATE_LED: watchdog timer MUST remain armed through STATE_UPDATE_LED!
+    const uint8_t remaining_subcmds[] = {0x10, 0x10, 0x03, 0x40, 0x48};
+    for (size_t i = 0; i < ARRAY_SIZE(remaining_subcmds); i++) {
+        r21[14] = remaining_subcmds[i];
+        feed_input_report(&d, r21, sizeof(r21));
+        EXPECT_TRUE(timer_linked_for(&d));
+    }
+
+    // Final reply (SUBCMD_SET_PLAYER_LEDS) transitions to STATE_READY and removes setup_timer.
+    r21[14] = 0x30;
+    feed_input_report(&d, r21, sizeof(r21));
+    EXPECT_FALSE(timer_linked_for(&d));
+}
+
+static int g_rumble_sm_start_calls = 0;
+static int g_rumble_sm_stop_calls = 0;
+static uni_rumble_result_t g_rumble_sm_result = UNI_RUMBLE_OK;
+
+static uni_rumble_result_t rumble_sm_mock_start(struct uni_hid_device_s* d,
+                                                uint8_t weak,
+                                                uint8_t strong,
+                                                uint8_t tl,
+                                                uint8_t tr) {
+    ARG_UNUSED(d);
+    ARG_UNUSED(weak);
+    ARG_UNUSED(strong);
+    ARG_UNUSED(tl);
+    ARG_UNUSED(tr);
+    g_rumble_sm_start_calls++;
+    return g_rumble_sm_result;
+}
+
+static uni_rumble_result_t rumble_sm_mock_stop(struct uni_hid_device_s* d) {
+    ARG_UNUSED(d);
+    g_rumble_sm_stop_calls++;
+    return g_rumble_sm_result;
+}
+
+TEST(rumble_delayed_stop_cancel_after_delay_and_ble_retry_cap) {
+    uni_hid_device_t d;
+    btstack_run_loop_base_timers = NULL;
+    uni_hid_device_init(&d);
+    uni_hid_parser_rumble_init(&d, rumble_sm_mock_start, rumble_sm_mock_stop);
+
+    // 1. Delayed-stop (delay > 0, duration == 0) while motors are running must stop hardware when delay fires.
+    g_rumble_sm_start_calls = 0;
+    g_rumble_sm_stop_calls = 0;
+    g_rumble_sm_result = UNI_RUMBLE_OK;
+
+    uni_hid_parser_rumble_play_dual(&d, 0, 500, 128, 255, rumble_sm_mock_start, rumble_sm_mock_stop);
+    EXPECT_EQ(1, g_rumble_sm_start_calls);
+    EXPECT_EQ(UNI_RUMBLE_STATE_IN_PROGRESS, d.rumble.state);
+    EXPECT_TRUE(d.rumble.hw_active);
+
+    uni_hid_parser_rumble_play_dual(&d, 100, 0, 0, 0, rumble_sm_mock_start, rumble_sm_mock_stop);
+    EXPECT_EQ(UNI_RUMBLE_STATE_DELAYED, d.rumble.state);
+    EXPECT_TRUE(d.rumble.hw_active);
+    EXPECT_EQ(0, g_rumble_sm_stop_calls);
+
+    d.rumble.timer_delayed_start.process(&d.rumble.timer_delayed_start);
+    EXPECT_EQ(1, g_rumble_sm_stop_calls);
+    EXPECT_EQ(UNI_RUMBLE_STATE_DISABLED, d.rumble.state);
+    EXPECT_FALSE(d.rumble.hw_active);
+
+    // 2. Cancel-after-delayed-replacement while hardware motors were active MUST send stop report.
+    g_rumble_sm_start_calls = 0;
+    g_rumble_sm_stop_calls = 0;
+    uni_hid_parser_rumble_play_dual(&d, 0, 500, 128, 255, rumble_sm_mock_start, rumble_sm_mock_stop);
+    EXPECT_TRUE(d.rumble.hw_active);
+    uni_hid_parser_rumble_play_dual(&d, 300, 200, 64, 64, rumble_sm_mock_start, rumble_sm_mock_stop);
+    EXPECT_EQ(UNI_RUMBLE_STATE_DELAYED, d.rumble.state);
+    EXPECT_TRUE(d.rumble.hw_active);
+    uni_hid_parser_rumble_play_dual(&d, 0, 0, 0, 0, rumble_sm_mock_start, rumble_sm_mock_stop);
+    EXPECT_EQ(1, g_rumble_sm_stop_calls);
+    EXPECT_EQ(UNI_RUMBLE_STATE_DISABLED, d.rumble.state);
+    EXPECT_FALSE(d.rumble.hw_active);
+
+    // 3. BLE retry cap: permanently failing UNI_RUMBLE_RETRY_BLE stops after UNI_RUMBLE_BLE_MAX_RETRIES.
+    g_rumble_sm_start_calls = 0;
+    g_rumble_sm_result = UNI_RUMBLE_RETRY_BLE;
+    uni_hid_parser_rumble_play_dual(&d, 0, 200, 128, 128, rumble_sm_mock_start, rumble_sm_mock_stop);
+    for (int i = 0; i < UNI_RUMBLE_BLE_MAX_RETRIES + 2 && d.rumble.state == UNI_RUMBLE_STATE_DELAYED; i++) {
+        d.rumble.timer_delayed_start.process(&d.rumble.timer_delayed_start);
+    }
+    EXPECT_EQ(UNI_RUMBLE_BLE_MAX_RETRIES + 1, g_rumble_sm_start_calls);
+    EXPECT_EQ(UNI_RUMBLE_STATE_DISABLED, d.rumble.state);
+    EXPECT_FALSE(timer_linked_for(&d));
+}
+
+TEST(parser_ds4_ds5_pitch_calib_and_battery_clamp) {
+    // 1. DS4: gyro pitch calibration denominator uses (pitch_minus - pitch_bias), and battery nibble >= 11 clamps.
+    {
+        uni_hid_device_t d;
+        setup_synthetic_device(&d, 0x054c, 0x09cc);
+        ASSERT_EQ(CONTROLLER_TYPE_PS4Controller, d.controller_type);
+
+        // Calibration report (0x02, 37 bytes): pitch/yaw/roll all identical with non-zero bias = 100,
+        // plus = 1100, minus = -900 -> denom for every axis must be |1100-100| + |-900-100| = 2000.
+        uint8_t cal[37];
+        memset(cal, 0, sizeof(cal));
+        cal[0] = 0x02;
+        write_le16(&cal[1], 100);    // gyro_pitch_bias
+        write_le16(&cal[3], 100);    // gyro_yaw_bias
+        write_le16(&cal[5], 100);    // gyro_roll_bias
+        write_le16(&cal[7], 1100);   // gyro_pitch_plus
+        write_le16(&cal[9], 1100);   // gyro_yaw_plus
+        write_le16(&cal[11], 1100);  // gyro_roll_plus
+        write_le16(&cal[13], -900);  // gyro_pitch_minus
+        write_le16(&cal[15], -900);  // gyro_yaw_minus
+        write_le16(&cal[17], -900);  // gyro_roll_minus
+        write_le16(&cal[19], 100);   // gyro_speed_plus
+        write_le16(&cal[21], 100);   // gyro_speed_minus
+        write_le16(&cal[23], 8192);  // acc_x_plus
+        write_le16(&cal[25], -8192);
+        write_le16(&cal[27], 8192);
+        write_le16(&cal[29], -8192);
+        write_le16(&cal[31], 8192);
+        write_le16(&cal[33], -8192);
+        feed_feature_report(&d, cal, sizeof(cal));
+
+        uint8_t rpt[78];
+        memset(rpt, 0, sizeof(rpt));
+        rpt[0] = 0x11;
+        rpt[1] = 0xc0;
+        // Equal raw gyro on pitch/yaw/roll (offset 3 + 12 = 15..20):
+        write_le16(&rpt[15], 1000);
+        write_le16(&rpt[17], 1000);
+        write_le16(&rpt[19], 1000);
+        // Battery status nibble = 15 (0x0f -> clamped to 10 -> 251, never wraps uint8_t):
+        rpt[3 + 29] = 0x0f;
+
+        feed_input_report(&d, rpt, sizeof(rpt));
+        EXPECT_FLOAT_NEAR(d.controller.gamepad.gyro[0], d.controller.gamepad.gyro[1], 1e-4f);
+        EXPECT_FLOAT_NEAR(d.controller.gamepad.gyro[0], d.controller.gamepad.gyro[2], 1e-4f);
+        EXPECT_EQ(251, d.controller.battery);
+    }
+
+    // 2. DS5: gyro pitch calibration denominator uses (pitch_minus - pitch_bias), and battery nibble >= 11 clamps.
+    {
+        uni_hid_device_t d;
+        setup_synthetic_device(&d, 0x054c, 0x0ce6);
+        ASSERT_EQ(CONTROLLER_TYPE_PS5Controller, d.controller_type);
+
+        // Walk DS5 feature handshake: 0x09 (pairing) -> 0x20 (fw version) -> 0x05 (calibration) -> READY.
+        uint8_t feat_09[20] = {0x09};
+        uint8_t feat_20[64] = {0x20};
+        feed_feature_report(&d, feat_09, sizeof(feat_09));
+        feed_feature_report(&d, feat_20, sizeof(feat_20));
+
+        uint8_t cal[41];
+        memset(cal, 0, sizeof(cal));
+        cal[0] = 0x05;
+        write_le16(&cal[1], 100);    // gyro_pitch_bias
+        write_le16(&cal[3], 100);    // gyro_yaw_bias
+        write_le16(&cal[5], 100);    // gyro_roll_bias
+        write_le16(&cal[7], 1100);   // gyro_pitch_plus
+        write_le16(&cal[9], -900);   // gyro_pitch_minus
+        write_le16(&cal[11], 1100);  // gyro_yaw_plus
+        write_le16(&cal[13], -900);  // gyro_yaw_minus
+        write_le16(&cal[15], 1100);  // gyro_roll_plus
+        write_le16(&cal[17], -900);  // gyro_roll_minus
+        write_le16(&cal[19], 100);   // gyro_speed_plus
+        write_le16(&cal[21], 100);   // gyro_speed_minus
+        write_le16(&cal[23], 8192);
+        write_le16(&cal[25], -8192);
+        write_le16(&cal[27], 8192);
+        write_le16(&cal[29], -8192);
+        write_le16(&cal[31], 8192);
+        write_le16(&cal[33], -8192);
+        feed_feature_report(&d, cal, sizeof(cal));
+
+        uint8_t rpt[78];
+        memset(rpt, 0, sizeof(rpt));
+        rpt[0] = 0x31;
+        // Equal raw gyro at &report[2] + offsetof(gyro) = 2 + 15 = 17..22:
+        write_le16(&rpt[17], 1000);
+        write_le16(&rpt[19], 1000);
+        write_le16(&rpt[21], 1000);
+        // Battery status nibble at &report[2] + 52 = 54: nibble 11 -> clamped to 10 -> 251.
+        rpt[54] = 0x0b;
+        feed_input_report(&d, rpt, sizeof(rpt));
+        EXPECT_FLOAT_NEAR(d.controller.gamepad.gyro[0], d.controller.gamepad.gyro[1], 1e-4f);
+        EXPECT_FLOAT_NEAR(d.controller.gamepad.gyro[0], d.controller.gamepad.gyro[2], 1e-4f);
+        EXPECT_EQ(251, d.controller.battery);
+    }
+}
+
+TEST(parser_sinput_battery_contract) {
+    uni_hid_device_t d;
+    setup_synthetic_device(&d, 0x2e8a, 0x10c6);
+    ASSERT_EQ(CONTROLLER_TYPE_SInputController, d.controller_type);
+
+    uint8_t rpt[19];
+    memset(rpt, 0, sizeof(rpt));
+    rpt[0] = 0x01;
+
+    // PLUG_NO_BATTERY (1) -> UNI_CONTROLLER_BATTERY_NOT_AVAILABLE (0)
+    rpt[1] = 1;
+    rpt[2] = 50;
+    feed_input_report(&d, rpt, sizeof(rpt));
+    EXPECT_EQ(UNI_CONTROLLER_BATTERY_NOT_AVAILABLE, d.controller.battery);
+
+    // Unknown plug status (0) -> 0
+    rpt[1] = 0;
+    rpt[2] = 50;
+    feed_input_report(&d, rpt, sizeof(rpt));
+    EXPECT_EQ(UNI_CONTROLLER_BATTERY_NOT_AVAILABLE, d.controller.battery);
+
+    // PLUG_CHARGED (3) -> UNI_CONTROLLER_BATTERY_FULL (255)
+    rpt[1] = 3;
+    rpt[2] = 0;
+    feed_input_report(&d, rpt, sizeof(rpt));
+    EXPECT_EQ(UNI_CONTROLLER_BATTERY_FULL, d.controller.battery);
+
+    // PLUG_ON_BATTERY (4): 0% -> 1, 50% -> 128, 100% -> 255, >100% clamped to 255
+    rpt[1] = 4;
+    rpt[2] = 0;
+    feed_input_report(&d, rpt, sizeof(rpt));
+    EXPECT_EQ(UNI_CONTROLLER_BATTERY_EMPTY, d.controller.battery);
+
+    rpt[2] = 50;
+    feed_input_report(&d, rpt, sizeof(rpt));
+    EXPECT_EQ(128, d.controller.battery);
+
+    rpt[2] = 100;
+    feed_input_report(&d, rpt, sizeof(rpt));
+    EXPECT_EQ(UNI_CONTROLLER_BATTERY_FULL, d.controller.battery);
+
+    rpt[2] = 150;
+    feed_input_report(&d, rpt, sizeof(rpt));
+    EXPECT_EQ(UNI_CONTROLLER_BATTERY_FULL, d.controller.battery);
+}
+
+TEST(parser_icade_switch_mapping_no_stuck_buttons) {
+    uni_hid_device_t d;
+    setup_synthetic_device(&d, 0x15e4, 0x0132);
+    ASSERT_EQ(CONTROLLER_TYPE_iCadeController, d.controller_type);
+    uni_bt_conn_set_state(&d.conn, UNI_BT_CONN_STATE_DEVICE_READY);
+
+    uni_gamepad_set_mappings_type(UNI_GAMEPAD_MAPPINGS_TYPE_SWITCH);
+    hid_globals_t g = {.logical_minimum = 0, .logical_maximum = 1, .report_size = 1, .report_count = 1};
+
+    // Press iCade Cabinet 'y' (BUTTON_A ON): remapped by Switch mapping to BUTTON_B.
+    d.report_parser.parse_usage(&d, &g, HID_USAGE_PAGE_KEYBOARD_KEYPAD, HID_USAGE_KB_Y, 1);
+    uni_hid_device_process_controller(&d);
+    EXPECT_EQ(BUTTON_B, d.controller.gamepad.buttons);
+
+    // Key-up event (`value == 0`) must NOT re-trigger or oscillate the remapped button!
+    d.report_parser.parse_usage(&d, &g, HID_USAGE_PAGE_KEYBOARD_KEYPAD, HID_USAGE_KB_Y, 0);
+    uni_hid_device_process_controller(&d);
+    EXPECT_EQ(BUTTON_B, d.controller.gamepad.buttons);
+
+    // Release iCade Cabinet 't' (BUTTON_A OFF): must clear cleanly to 0 (no stuck BUTTON_B!).
+    d.report_parser.parse_usage(&d, &g, HID_USAGE_PAGE_KEYBOARD_KEYPAD, HID_USAGE_KB_T, 1);
+    uni_hid_device_process_controller(&d);
+    EXPECT_EQ(0, d.controller.gamepad.buttons);
+
+    uni_gamepad_set_mappings_type(UNI_GAMEPAD_MAPPINGS_TYPE_XBOX);
+}
+
+TEST(parser_xboxone_multi_report_ac_home_v31_triggers_and_bredr_rumble) {
+    uni_hid_device_t d;
+    setup_synthetic_device(&d, 0x045e, 0x02e0);
+    ASSERT_EQ(CONTROLLER_TYPE_XBoxOneController, d.controller_type);
+
+    // 1. FW 3.1 trigger threshold emulation (AXIS_Z -> BUTTON_TRIGGER_L, AXIS_RZ -> BUTTON_TRIGGER_R).
+    hid_globals_t pedal_g = {.logical_minimum = 0, .logical_maximum = 1023, .report_size = 10, .report_count = 1};
+    d.report_parser.init_report(&d);
+    d.report_parser.parse_usage(&d, &pedal_g, HID_USAGE_PAGE_GENERIC_DESKTOP, HID_USAGE_AXIS_Z, 100);
+    d.report_parser.parse_usage(&d, &pedal_g, HID_USAGE_PAGE_GENERIC_DESKTOP, HID_USAGE_AXIS_RZ, 200);
+    EXPECT_EQ(BUTTON_TRIGGER_L | BUTTON_TRIGGER_R, d.controller.gamepad.buttons);
+
+    // 2. Multi-report-ID preservation (0x01 gamepad, 0x02 AC_HOME, 0x04 battery) using FW 4.8 descriptor.
+    EXPECT_TRUE(uni_hid_parser_xboxone_does_name_match(&d, "Xbox Wireless Controller"));
+    d.report_parser.setup(&d);
+    uint8_t rpt01[17] = {
+        0x01, 0xff, 0xff,  // X = 511
+        0x00, 0x80,        // Y = 0
+        0x00, 0x80,        // Z = 0
+        0x00, 0x80,        // Rz = 0
+        0x00, 0x00,        // Brake = 0
+        0x00, 0x00,        // Accel = 0
+        0x00,              // Hat = center
+        0x01, 0x00,        // Button 1 -> BUTTON_A
+        0x00,
+    };
+    uni_hid_parse_input_report(&d, rpt01, sizeof(rpt01));
+    EXPECT_EQ(511, d.controller.gamepad.axis_x);
+    EXPECT_EQ(BUTTON_A, d.controller.gamepad.buttons);
+
+    // Report 0x04 (Battery = 180) must NOT wipe gamepad state.
+    uint8_t rpt04[2] = {0x04, 180};
+    uni_hid_parse_input_report(&d, rpt04, sizeof(rpt04));
+    EXPECT_EQ(180, d.controller.battery);
+    EXPECT_EQ(511, d.controller.gamepad.axis_x);
+    EXPECT_EQ(BUTTON_A, d.controller.gamepad.buttons);
+
+    // Report 0x02 (AC_HOME pressed = 1) must set MISC_BUTTON_SYSTEM and preserve gamepad & battery.
+    uint8_t rpt02_on[2] = {0x02, 0x01};
+    uni_hid_parse_input_report(&d, rpt02_on, sizeof(rpt02_on));
+    EXPECT_EQ(MISC_BUTTON_SYSTEM, d.controller.gamepad.misc_buttons);
+    EXPECT_EQ(180, d.controller.battery);
+    EXPECT_EQ(511, d.controller.gamepad.axis_x);
+    EXPECT_EQ(BUTTON_A, d.controller.gamepad.buttons);
+
+    // Subsequent Report 0x01 must preserve battery and active Report 0x02 Home state.
+    uni_hid_parse_input_report(&d, rpt01, sizeof(rpt01));
+    EXPECT_EQ(180, d.controller.battery);
+    EXPECT_EQ(MISC_BUTTON_SYSTEM, d.controller.gamepad.misc_buttons);
+
+    // Report 0x02 (AC_HOME released = 0) clears MISC_BUTTON_SYSTEM while keeping gamepad & battery.
+    uint8_t rpt02_off[2] = {0x02, 0x00};
+    uni_hid_parse_input_report(&d, rpt02_off, sizeof(rpt02_off));
+    EXPECT_EQ(0, d.controller.gamepad.misc_buttons);
+    EXPECT_EQ(180, d.controller.battery);
+    EXPECT_EQ(BUTTON_A, d.controller.gamepad.buttons);
+
+    // 3. BR/EDR Xbox One upgraded to FW 5.x (hids_cid == 0xffff) must use L2CAP rumble, NOT BLE HIDS.
+    hid_globals_t btn_g = {.logical_minimum = 0, .logical_maximum = 1, .report_size = 1, .report_count = 1};
+    d.report_parser.init_report(&d);
+    d.report_parser.parse_usage(&d, &btn_g, HID_USAGE_PAGE_CONSUMER, HID_USAGE_RECORD, 1);
+    d.conn.protocol = UNI_BT_CONN_PROTOCOL_BR_EDR;
+    d.conn.interrupt_cid = 0x0041;
+    d.hids_cid = 0xffff;
+    uni_circular_buffer_reset(&d.outgoing_buffer);
+    g_mock_hids_write_calls = 0;
+
+    d.report_parser.play_dual_rumble(&d, 0, 200, 128, 255);
+    EXPECT_EQ(0, g_mock_hids_write_calls);
+    EXPECT_EQ(0, uni_circular_buffer_is_empty(&d.outgoing_buffer));
+    d.report_parser.play_dual_rumble(&d, 0, 0, 0, 0);
+}
+
+TEST(parser_steam_triton_synthetic_rumble_guard_and_delay) {
+    uni_hid_device_t d;
+    setup_synthetic_device(&d, UNI_TRITON_VALVE_VID, UNI_TRITON_PID_BLE);
+    ASSERT_EQ(CONTROLLER_TYPE_SteamControllerTriton, d.controller_type);
+
+    // 1. Synthetic device (UNI_BT_CONN_HANDLE_INVALID) must not link any rumble timer into BTstack.
+    d.report_parser.play_dual_rumble(&d, 50, 200, 128, 255);
+    EXPECT_FALSE(timer_linked_for(&d));
+
+    // 2. Live connection handle honors start_delay_ms -> IN_PROGRESS -> DISABLED cleanly.
+    d.conn.handle = 0x0060;
+    d.report_parser.play_dual_rumble(&d, 100, 250, 128, 255);
+    EXPECT_EQ(UNI_RUMBLE_STATE_DELAYED, d.rumble.state);
+    EXPECT_TRUE(timer_linked_for(&d));
+
+    d.rumble.timer_delayed_start.process(&d.rumble.timer_delayed_start);
+    EXPECT_EQ(UNI_RUMBLE_STATE_IN_PROGRESS, d.rumble.state);
+
+    d.rumble.timer_duration.process(&d.rumble.timer_duration);
+    EXPECT_EQ(UNI_RUMBLE_STATE_DISABLED, d.rumble.state);
+    EXPECT_FALSE(timer_linked_for(&d));
+    d.report_parser.deinit(&d);
+}
+
 int main(int argc, char** argv) {
     ARG_UNUSED(argc);
     ARG_UNUSED(argv);
@@ -4114,6 +4569,14 @@ int main(int argc, char** argv) {
     RUN_TEST(parser_steam_triton_reports_sticks_triggers_imu_and_extra_info);
     RUN_TEST(parser_switch_request_sleep);
     RUN_TEST(ble_parsers_hids_write_report_uses_parser_data_buffer);
+    RUN_TEST(parser_generic_ry_keyboard_kb_none_mouse_wheel_ds3_bounds);
+    RUN_TEST(parser_switch_spi_high_addr_and_fsm_watchdog);
+    RUN_TEST(rumble_delayed_stop_cancel_after_delay_and_ble_retry_cap);
+    RUN_TEST(parser_ds4_ds5_pitch_calib_and_battery_clamp);
+    RUN_TEST(parser_sinput_battery_contract);
+    RUN_TEST(parser_icade_switch_mapping_no_stuck_buttons);
+    RUN_TEST(parser_xboxone_multi_report_ac_home_v31_triggers_and_bredr_rumble);
+    RUN_TEST(parser_steam_triton_synthetic_rumble_guard_and_delay);
 
     return test_summary();
 }

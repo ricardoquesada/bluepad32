@@ -39,7 +39,7 @@
 
 // Minimal Platform Implementation (returns NULL from get_property to simulate
 // non-Unijoysticle platforms such as POSIX, Pico W, Arduino, or Custom).
-static uni_error_t mock_on_device_discovered(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi) {
+static uni_error_t mock_on_device_discovered(bd_addr_t addr, const char* name, uint32_t cod, uint8_t rssi) {
     (void)addr;
     (void)name;
     (void)cod;
@@ -719,6 +719,38 @@ TEST(ble_service_properties_defaults_roundtrip_and_shared_buffer_safety) {
     EXPECT_EQ(uni_hid_device_get_allowed_types(), UNI_HID_DEVICE_TYPE_ALL);
 }
 
+TEST(balance_board_ema_convergence_and_release) {
+    uni_balance_board_init();
+    uni_balance_board_state_t state = {0};
+    uni_joystick_t joy = {0};
+
+    // 1. Constant top load (tl + tr = 20000): EMA with `+=` must monotonically converge toward 20000
+    //    (previously `=` stalled at ~1132 and never crossed move_threshold=1500!).
+    uni_balance_board_t load = {.tl = 10000, .tr = 10000, .bl = 0, .br = 0};
+    int prev_top = -1;
+    for (int i = 0; i < 100; i++) {
+        memset(&joy, 0, sizeof(joy));
+        uni_joy_to_single_joy_from_balance_board(&load, &state, &joy);
+        EXPECT_TRUE(state.smooth_top >= prev_top);
+        prev_top = state.smooth_top;
+    }
+    EXPECT_GT(state.smooth_top, 19500);
+    EXPECT_EQ(joy.up, 1);
+    EXPECT_EQ(joy.down, 0);
+
+    // 2. Release back to zero load: EMA must monotonically decay toward 0 and release joy.up.
+    uni_balance_board_t zero = {0};
+    prev_top = state.smooth_top;
+    for (int i = 0; i < 100; i++) {
+        memset(&joy, 0, sizeof(joy));
+        uni_joy_to_single_joy_from_balance_board(&zero, &state, &joy);
+        EXPECT_TRUE(state.smooth_top <= prev_top);
+        prev_top = state.smooth_top;
+    }
+    EXPECT_TRUE(state.smooth_top < 200);
+    EXPECT_EQ(joy.up, 0);
+}
+
 int main(void) {
     btstack_memory_init();
     btstack_run_loop_init(btstack_run_loop_posix_get_instance());
@@ -730,6 +762,7 @@ int main(void) {
     RUN_TEST(balance_board_directional_smoothing_and_fire_hysteresis_b2);
     RUN_TEST(property_btstack_tlv_posix_env_path_override_and_default_fallback);
     RUN_TEST(ble_service_properties_defaults_roundtrip_and_shared_buffer_safety);
+    RUN_TEST(balance_board_ema_convergence_and_release);
 
     return test_summary();
 }

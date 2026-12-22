@@ -373,7 +373,7 @@ uint8_t uni_hid_device_get_allowed_types(void);
  * @param rssi Received Signal Strength Indicator (RSSI) in `0..255`. Higher values mean stronger signal.
  * @returns `UNI_ERROR_SUCCESS` to connect to the device, or an error code to ignore it.
  */
-uni_error_t uni_hid_device_on_device_discovered(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi);
+uni_error_t uni_hid_device_on_device_discovered(bd_addr_t addr, const char* name, uint32_t cod, uint8_t rssi);
 
 /**
  * @brief Sets the HID descriptor for the given HID device.

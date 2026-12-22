@@ -628,7 +628,7 @@ void posix_imgui_on_init_complete(void) {
 }
 
 /// Filters newly discovered Bluetooth devices against `g_allowed_device_types_mask`.
-uni_error_t posix_imgui_on_device_discovered(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi) {
+uni_error_t posix_imgui_on_device_discovered(bd_addr_t addr, const char* name, uint32_t cod, uint8_t rssi) {
     (void)rssi;
     const uint32_t device_types = classify_cod_device_types(cod);
     const uint32_t allowed_mask = g_allowed_device_types_mask.load(std::memory_order_acquire);

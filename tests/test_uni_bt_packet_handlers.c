@@ -189,7 +189,7 @@ static void mock_platform_on_init_complete(void) {
     g_init_complete_count++;
 }
 
-static uni_error_t mock_platform_on_device_discovered(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi) {
+static uni_error_t mock_platform_on_device_discovered(bd_addr_t addr, const char* name, uint32_t cod, uint8_t rssi) {
     (void)addr;
     ARG_UNUSED(name);
     ARG_UNUSED(cod);
@@ -4377,6 +4377,120 @@ TEST(bt_bredr_duplicate_inquiry_and_timer_rearm_safety) {
     uni_hid_device_delete(d);
 }
 
+TEST(bt_le_scan_params_and_short_hid_report) {
+    reset_test_fixture();
+
+    // 1. Exact 6-byte heap-allocated GATTSERVICE_SUBEVENT_SCAN_PARAMETERS_SERVICE_CONNECTED:
+    //    Previously read 7 bytes OOB via device_information_pnp_id_get_*!
+    uint8_t* scan_pkt = (uint8_t*)malloc(6);
+    ASSERT_NE(NULL, scan_pkt);
+    scan_pkt[0] = HCI_EVENT_GATTSERVICE_META;
+    scan_pkt[1] = 4;
+    scan_pkt[2] = GATTSERVICE_SUBEVENT_SCAN_PARAMETERS_SERVICE_CONNECTED;
+    little_endian_store_16(scan_pkt, 3, 0x0050);
+    scan_pkt[5] = ERROR_CODE_SUCCESS;
+    uni_bt_le_on_hci_event_gattservice_meta(scan_pkt, 6);
+    // Also verify truncated 5-byte packet is rejected safely:
+    uni_bt_le_on_hci_event_gattservice_meta(scan_pkt, 5);
+    free(scan_pkt);
+
+    // 2. Truncated GATTSERVICE_SUBEVENT_HID_REPORT (< 9 bytes and report_len > size - 9).
+    bd_addr_t addr = {0x90, 0x01, 0x02, 0x03, 0x04, 0x05};
+    uni_hid_device_t* d = uni_hid_device_create(addr);
+    ASSERT_NE(NULL, d);
+    d->hids_cid = 0x0015;
+    uni_bt_conn_set_state(&d->conn, UNI_BT_CONN_STATE_DEVICE_READY);
+
+    int prev_data = g_controller_data_count;
+    uint8_t* short_hdr = (uint8_t*)malloc(5);
+    ASSERT_NE(NULL, short_hdr);
+    short_hdr[0] = HCI_EVENT_GATTSERVICE_META;
+    short_hdr[1] = 3;
+    short_hdr[2] = GATTSERVICE_SUBEVENT_HID_REPORT;
+    little_endian_store_16(short_hdr, 3, 0x0015);
+    uni_bt_le_on_hci_event_gattservice_meta(short_hdr, 5);
+    free(short_hdr);
+    EXPECT_EQ(prev_data, g_controller_data_count);
+
+    // Claim report_len = 40 when only 2 payload bytes exist (size = 11 -> size - 9 = 2):
+    uint8_t* trunc_rpt = (uint8_t*)malloc(11);
+    ASSERT_NE(NULL, trunc_rpt);
+    trunc_rpt[0] = HCI_EVENT_GATTSERVICE_META;
+    trunc_rpt[1] = 9;
+    trunc_rpt[2] = GATTSERVICE_SUBEVENT_HID_REPORT;
+    little_endian_store_16(trunc_rpt, 3, 0x0015);
+    trunc_rpt[5] = 0;                          // service_index
+    trunc_rpt[6] = 1;                          // report_id
+    little_endian_store_16(trunc_rpt, 7, 40);  // report_len > (11 - 9)
+    trunc_rpt[9] = 0x01;
+    trunc_rpt[10] = 0x02;
+    uni_bt_le_on_hci_event_gattservice_meta(trunc_rpt, 11);
+    free(trunc_rpt);
+    EXPECT_EQ(prev_data, g_controller_data_count);
+
+    uni_hid_device_delete(d);
+}
+
+TEST(bt_bredr_remote_name_non_nul_248b_and_truncated_hci_sdp) {
+    reset_test_fixture();
+
+    // 1. Non-NUL-terminated 248-byte HCI_EVENT_REMOTE_NAME_REQUEST_COMPLETE (9B header + 248B name = 257B).
+    bd_addr_t addr = {0x91, 0x02, 0x03, 0x04, 0x05, 0x06};
+    uni_hid_device_t* d = uni_hid_device_create(addr);
+    ASSERT_NE(NULL, d);
+    uni_bt_conn_set_state(&d->conn, UNI_BT_CONN_STATE_DEVICE_READY);
+
+    uint8_t* name_pkt = (uint8_t*)malloc(257);
+    ASSERT_NE(NULL, name_pkt);
+    name_pkt[0] = HCI_EVENT_REMOTE_NAME_REQUEST_COMPLETE;
+    name_pkt[1] = 255;
+    name_pkt[2] = 0x00;  // status = success
+    reverse_bd_addr(addr, &name_pkt[3]);
+    memset(&name_pkt[9], 'X', 248);  // Deliberately NO NUL byte!
+    uni_bt_bredr_on_hci_remote_name_request_complete(0, name_pkt, 257);
+    EXPECT_TRUE(uni_hid_device_has_name(d));
+    EXPECT_EQ(HID_MAX_NAME_LEN - 1, strlen(d->name));
+    EXPECT_EQ('X', d->name[0]);
+    EXPECT_EQ('X', d->name[HID_MAX_NAME_LEN - 2]);
+    EXPECT_EQ('\0', d->name[HID_MAX_NAME_LEN - 1]);
+
+    // Truncated (< 9 bytes) remote name event must be rejected safely:
+    uni_bt_bredr_on_hci_remote_name_request_complete(0, name_pkt, 8);
+    free(name_pkt);
+
+    // 2. Truncated HCI_EVENT_COMMAND_COMPLETE (5 bytes) and HCI_EVENT_USER_CONFIRMATION_REQUEST (10 bytes).
+    uint8_t* cmd_short = (uint8_t*)malloc(5);
+    ASSERT_NE(NULL, cmd_short);
+    cmd_short[0] = HCI_EVENT_COMMAND_COMPLETE;
+    cmd_short[1] = 3;
+    cmd_short[2] = 1;
+    little_endian_store_16(cmd_short, 3, 0x0c03);
+    uni_bt_packet_handler(HCI_EVENT_PACKET, 0, cmd_short, 5);
+    free(cmd_short);
+
+    uint8_t* ssp_short = (uint8_t*)malloc(10);
+    ASSERT_NE(NULL, ssp_short);
+    memset(ssp_short, 0, 10);
+    ssp_short[0] = HCI_EVENT_USER_CONFIRMATION_REQUEST;
+    ssp_short[1] = 8;
+    uni_bt_packet_handler(HCI_EVENT_PACKET, 0, ssp_short, 10);
+    free(ssp_short);
+
+    // 3. Truncated SDP_EVENT_QUERY_ATTRIBUTE_VALUE (10 bytes < 11) in both HID and PID SDP handlers.
+    uni_bt_sdp_set_device_for_test(d);
+    uint8_t* sdp_short = (uint8_t*)malloc(10);
+    ASSERT_NE(NULL, sdp_short);
+    memset(sdp_short, 0, 10);
+    sdp_short[0] = SDP_EVENT_QUERY_ATTRIBUTE_VALUE;
+    sdp_short[1] = 8;
+    uni_handle_sdp_hid_query_result(HCI_EVENT_PACKET, 0, sdp_short, 10);
+    uni_handle_sdp_pid_query_result(HCI_EVENT_PACKET, 0, sdp_short, 10);
+    free(sdp_short);
+    uni_bt_sdp_set_device_for_test(NULL);
+
+    uni_hid_device_delete(d);
+}
+
 // ============================================================================
 // Main Test Runner
 // ============================================================================
@@ -4418,6 +4532,8 @@ int main(void) {
     RUN_TEST(bt_allowlist_rejects_zero_addr_when_enforced);
     RUN_TEST(bt_service_ignores_master_role_and_survives_deinit_with_pending_indication);
     RUN_TEST(bt_bredr_duplicate_inquiry_and_timer_rearm_safety);
+    RUN_TEST(bt_le_scan_params_and_short_hid_report);
+    RUN_TEST(bt_bredr_remote_name_non_nul_248b_and_truncated_hci_sdp);
 
     return test_summary();
 }
