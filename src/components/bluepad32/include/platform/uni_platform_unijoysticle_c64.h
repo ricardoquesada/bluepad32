@@ -27,7 +27,6 @@ typedef enum {
 } uni_platform_unijoysticle_c64_pot_mode_t;
 
 void uni_platform_unijoysticle_c64_set_pot_mode(uni_platform_unijoysticle_c64_pot_mode_t mode);
-void uni_platform_unijoysticle_c64_set_pot_level(gpio_num_t gpio_num, uint8_t level);
 
 const struct uni_platform_unijoysticle_variant* uni_platform_unijoysticle_c64_create_variant(void);
 

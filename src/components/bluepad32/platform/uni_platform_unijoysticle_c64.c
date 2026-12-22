@@ -8,15 +8,19 @@
 
 #include "platform/uni_platform_unijoysticle_c64.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <sys/cdefs.h>
+#include <string.h>
 
 #include <argtable3/argtable3.h>
 #include <esp_console.h>
 #include <esp_err.h>
+#include <esp_rom_sys.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 #include "sdkconfig.h"
 
@@ -36,11 +40,17 @@
 enum {
     EVENT_SYNC_IRQ_0,
     EVENT_SYNC_IRQ_1,
+    EVENT_SYNC_STOP,
+};
+
+struct pot_mode_task_ctx {
+    uni_platform_unijoysticle_c64_pot_mode_t mode;
+    SemaphoreHandle_t done_sem;
 };
 
 static volatile bool pot_x_leads = true;  // if false, y leads
 static volatile uint16_t pot_x_delay_us = uS_MAX;
-static volatile uint16_t pot_y_delay_us = uS_MAX;
+static volatile uint16_t pot_y_delay_us = 0;
 
 // --- Consts (ROM)
 
@@ -82,9 +92,12 @@ _Static_assert(UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_COUNT <= 0xff,
                "uni_platform_unijoysticle_c64_pot_mode_t must fit in uint8_t");
 
 // Globals to the file (RAM)
-static EventGroupHandle_t _sync_irq_group;
-static TaskHandle_t _sync_task;
-uni_platform_unijoysticle_c64_pot_mode_t _pot_mode = UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_INVALID;
+static StaticSemaphore_t s_pot_mode_mutex_buf;
+static SemaphoreHandle_t s_pot_mode_mutex;
+static EventGroupHandle_t s_sync_irq_group;
+static SemaphoreHandle_t s_sync_task_done_sem;
+static TaskHandle_t s_sync_task;
+static atomic_int s_pot_mode = UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_INVALID;
 
 static struct {
     struct arg_str* value;
@@ -130,41 +143,48 @@ static void enable_rumble_callback(void* context) {
     }
 }
 
-_Noreturn static void sync_irq_event_task(void* arg) {
+static void sync_irq_event_task(void* arg) {
     ARG_UNUSED(arg);
     // timeout of 100s
     const TickType_t xTicksToWait = pdMS_TO_TICKS(100000);
-    while (1) {
-        EventBits_t bits = xEventGroupWaitBits(_sync_irq_group, BIT(EVENT_SYNC_IRQ_0) | BIT(EVENT_SYNC_IRQ_1), pdTRUE,
-                                               pdFALSE, xTicksToWait);
+    while (true) {
+        EventBits_t bits =
+            xEventGroupWaitBits(s_sync_irq_group, BIT(EVENT_SYNC_IRQ_0) | BIT(EVENT_SYNC_IRQ_1) | BIT(EVENT_SYNC_STOP),
+                                pdTRUE, pdFALSE, xTicksToWait);
 
         // timeout ?
         if (bits == 0)
             continue;
 
+        if (bits & BIT(EVENT_SYNC_STOP))
+            break;
+
         // EVENT_SYNC_IRQ_ events come from the C64.
         // They should be considered "hi" events.
         if (bits & BIT(EVENT_SYNC_IRQ_0)) {
-            // gpio_set_level(g_gpio_config->leds[LED_J1], 1);
             syncirq_callback_registration[0].callback = &enable_rumble_callback;
             syncirq_callback_registration[0].context = (void*)(uintptr_t)(GAMEPAD_SEAT_A);
             btstack_run_loop_execute_on_main_thread(&syncirq_callback_registration[0]);
         }
 
         if (bits & BIT(EVENT_SYNC_IRQ_1)) {
-            // gpio_set_level(g_gpio_config->leds[LED_J2], 1);
             syncirq_callback_registration[1].callback = &enable_rumble_callback;
             syncirq_callback_registration[1].context = (void*)(uintptr_t)(GAMEPAD_SEAT_B);
             btstack_run_loop_execute_on_main_thread(&syncirq_callback_registration[1]);
         }
     }
+
+    if (s_sync_task_done_sem != NULL) {
+        xSemaphoreGive(s_sync_task_done_sem);
+    }
+    vTaskDelete(NULL);
 }
 
 static IRAM_ATTR void gpio_isr_handler_sync(void* arg) {
     int sync_idx = (int)(uintptr_t)arg;
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
 
-    xEventGroupSetBitsFromISR(_sync_irq_group, BIT(sync_idx), &xHigherPriorityTaskWoken);
+    xEventGroupSetBitsFromISR(s_sync_irq_group, BIT(sync_idx), &xHigherPriorityTaskWoken);
     if (xHigherPriorityTaskWoken == pdTRUE)
         portYIELD_FROM_ISR();
 }
@@ -173,10 +193,25 @@ static inline void delay_us(uint32_t delay) {
     esp_rom_delay_us(delay);
 }
 
-static IRAM_ATTR void gpio_isr_handler_paddle(void* arg) {
+// Not marked IRAM_ATTR because gpio_set_level() is flash-resident when CONFIG_GPIO_CTRL_FUNC_IN_IRAM is unset.
+static void gpio_isr_handler_paddle(void* arg) {
     ARG_UNUSED(arg);
     // From:
     // https://github.com/LeifBloomquist/JoystickEmulator/blob/master/Arduino/PaddleEmulator/PaddleEmulator.ino
+    bool x_leads = pot_x_leads;
+    uint16_t x_delay = pot_x_delay_us;
+    uint16_t y_delay = pot_y_delay_us;
+
+    // Clamp total delay (220us discharge + first_delay + second_delay <= 463us) within the 512us SID window.
+    uint16_t first_delay = x_leads ? x_delay : y_delay;
+    uint16_t second_delay = x_leads ? y_delay : x_delay;
+    if (first_delay > uS_MAX) {
+        first_delay = uS_MAX;
+    }
+    if (second_delay > (uint16_t)(uS_MAX - first_delay)) {
+        second_delay = (uint16_t)(uS_MAX - first_delay);
+    }
+
     gpio_set_level(GPIO_NUM_16, 1);
     gpio_set_level(GPIO_NUM_33, 1);
 
@@ -186,17 +221,163 @@ static IRAM_ATTR void gpio_isr_handler_paddle(void* arg) {
     delay_us(220);
 
     // Now, delay the amount required to represent the desired values.
-    if (pot_x_leads) {
-        delay_us(pot_x_delay_us);
+    if (x_leads) {
+        delay_us(first_delay);
         gpio_set_level(GPIO_NUM_16, 0);
-        delay_us(pot_y_delay_us);  // This is a delta!
+        delay_us(second_delay);  // This is a delta!
         gpio_set_level(GPIO_NUM_33, 0);
     } else {
-        delay_us(pot_y_delay_us);
+        delay_us(first_delay);
         gpio_set_level(GPIO_NUM_33, 0);
-        delay_us(pot_x_delay_us);  // This is a delta!
+        delay_us(second_delay);  // This is a delta!
         gpio_set_level(GPIO_NUM_16, 0);
     }
+}
+
+static void disable_sync_irq_pin(gpio_num_t gpio) {
+    if (gpio == -1) {
+        return;
+    }
+    gpio_config_t io_conf = {
+        .intr_type = GPIO_INTR_DISABLE,
+        .mode = GPIO_MODE_INPUT,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pin_bit_mask = BIT64(gpio),
+    };
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
+    esp_err_t err = gpio_isr_handler_remove(gpio);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        loge("unijoysticle c64: gpio_isr_handler_remove(%d) failed: %d\n", gpio, err);
+    }
+}
+
+static void set_gpio_level_for_pot_c64(gpio_num_t gpio_num, bool level) {
+    uni_platform_unijoysticle_c64_pot_mode_t mode = (uni_platform_unijoysticle_c64_pot_mode_t)atomic_load(&s_pot_mode);
+
+    if (mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_3BUTTONS ||
+        mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_5BUTTONS) {
+        // C64 uses pull-ups for Pot-x, Pot-y, so the value needs to be "inverted" to be off.
+        uni_gpio_set_level(gpio_num, !level);
+    } else if (mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_RUMBLE) {
+        // Leave it disabled to allow the SYNC to reach ESP32 without interference.
+        uni_gpio_set_level(gpio_num, level);
+    } else if (mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_PADDLE) {
+        // do nothing
+    } else {
+        loge("unijoysticle: unsupported pot_level mode: %d\n", mode);
+    }
+}
+
+static void apply_idle_pot_levels(void) {
+    set_gpio_level_for_pot_c64(gpio_config_univ2c64.port_a[UNI_PLATFORM_UNIJOYSTICLE_JOY_BUTTON2], 0);
+    set_gpio_level_for_pot_c64(gpio_config_univ2c64.port_a[UNI_PLATFORM_UNIJOYSTICLE_JOY_BUTTON3], 0);
+    set_gpio_level_for_pot_c64(gpio_config_univ2c64.port_b[UNI_PLATFORM_UNIJOYSTICLE_JOY_BUTTON2], 0);
+    set_gpio_level_for_pot_c64(gpio_config_univ2c64.port_b[UNI_PLATFORM_UNIJOYSTICLE_JOY_BUTTON3], 0);
+}
+
+static void set_pot_mode_from_cpu(void* arg) {
+    // From ESP-IDF documentation:
+    // "Register Timer interrupt handler, the handler is an ISR.
+    // The handler will be attached to the same CPU core that this function is running on."
+    struct pot_mode_task_ctx* ctx = (struct pot_mode_task_ctx*)arg;
+    uni_platform_unijoysticle_c64_pot_mode_t mode = ctx->mode;
+    uni_platform_unijoysticle_c64_pot_mode_t prev_mode =
+        (uni_platform_unijoysticle_c64_pot_mode_t)atomic_load(&s_pot_mode);
+
+    if (prev_mode == mode) {
+        goto exit;
+    }
+
+    // Tear down previous mode resources before configuring the new mode.
+    if (prev_mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_PADDLE) {
+        disable_sync_irq_pin(gpio_config_univ2c64.sync_irq[0]);
+    } else if (prev_mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_RUMBLE) {
+        for (int i = 0; i < UNI_PLATFORM_UNIJOYSTICLE_SYNC_IRQ_MAX; i++) {
+            disable_sync_irq_pin(gpio_config_univ2c64.sync_irq[i]);
+        }
+        if (s_sync_task != NULL) {
+            xEventGroupSetBits(s_sync_irq_group, BIT(EVENT_SYNC_STOP));
+            if (s_sync_task_done_sem != NULL) {
+                xSemaphoreTake(s_sync_task_done_sem, portMAX_DELAY);
+            }
+            s_sync_task = NULL;
+        }
+    }
+
+    gpio_config_t io_conf = {0};
+
+    if (mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_3BUTTONS ||
+        mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_5BUTTONS) {
+        // Nothing extra to initialize; previous mode resources were torn down above.
+    } else if (mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_RUMBLE) {
+        if (s_sync_irq_group == NULL) {
+            s_sync_irq_group = xEventGroupCreate();
+        }
+        if (s_sync_task_done_sem == NULL) {
+            s_sync_task_done_sem = xSemaphoreCreateBinary();
+        }
+        if (s_sync_irq_group == NULL || s_sync_task_done_sem == NULL) {
+            loge("unijoysticle c64: failed to allocate sync IRQ primitives\n");
+            goto exit;
+        }
+
+        xEventGroupClearBits(s_sync_irq_group, BIT(EVENT_SYNC_IRQ_0) | BIT(EVENT_SYNC_IRQ_1) | BIT(EVENT_SYNC_STOP));
+        (void)xSemaphoreTake(s_sync_task_done_sem, 0);
+
+        if (xTaskCreatePinnedToCore(sync_irq_event_task, "bp.uni.sync_irq", 2048, NULL, TASK_SYNC_IRQ_PRIO,
+                                    &s_sync_task, POT_TASK_CPU) != pdPASS) {
+            loge("unijoysticle c64: failed to create sync_irq_event_task\n");
+            s_sync_task = NULL;
+            goto exit;
+        }
+
+        // Sync IRQs
+        for (int i = 0; i < UNI_PLATFORM_UNIJOYSTICLE_SYNC_IRQ_MAX; i++) {
+            gpio_num_t gpio = gpio_config_univ2c64.sync_irq[i];
+            if (gpio == -1)
+                continue;
+
+            // Set Interrupt handler
+            io_conf.intr_type = GPIO_INTR_NEGEDGE;
+            io_conf.mode = GPIO_MODE_INPUT;
+            io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+            // GPIOs 34~39 don't have internal Pull-up resistors.
+            io_conf.pull_up_en = (gpio < GPIO_NUM_34) ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
+            io_conf.pin_bit_mask = BIT64(gpio);
+            ESP_ERROR_CHECK(gpio_config(&io_conf));
+            // "i" must match EVENT_SYNC_IRQ_0, etc.
+            ESP_ERROR_CHECK(gpio_isr_handler_add(gpio, gpio_isr_handler_sync, (void*)(uintptr_t)i));
+        }
+    } else if (mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_PADDLE) {
+        // Sync IRQs
+        gpio_num_t gpio = gpio_config_univ2c64.sync_irq[0];
+        if (gpio != -1) {
+            // Set Interrupt handler
+            io_conf.intr_type = GPIO_INTR_NEGEDGE;
+            io_conf.mode = GPIO_MODE_INPUT;
+            io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+            // GPIOs 34~39 don't have internal Pull-up resistors.
+            io_conf.pull_up_en = (gpio < GPIO_NUM_34) ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
+            io_conf.pin_bit_mask = BIT64(gpio);
+            ESP_ERROR_CHECK(gpio_config(&io_conf));
+            ESP_ERROR_CHECK(gpio_isr_handler_add(gpio, gpio_isr_handler_paddle, (void*)(uintptr_t)0));
+        }
+    } else {
+        loge("unijoysticle: unsupported gamepad mode: %d\n", mode);
+        goto exit;
+    }
+
+    atomic_store(&s_pot_mode, (int)mode);
+    if (get_c64_pot_mode_from_nvs() != (int)mode) {
+        set_c64_pot_mode_to_nvs(mode);
+    }
+    apply_idle_pot_levels();
+
+exit:
+    xSemaphoreGive(ctx->done_sem);
+    // Kill itself
+    vTaskDelete(NULL);
 }
 
 static void print_c64_pot_mode(void) {
@@ -240,109 +421,8 @@ static int cmd_c64_pot_mode(int argc, char** argv) {
     return 0;
 }
 
-//
-// Public
-//
-static void set_pot_mode_from_cpu(void* m) {
-    // From ESP-IDF documentation:
-    // "Register Timer interrupt handler, the handler is an ISR.
-    // The handler will be attached to the same CPU core that this function is running on."
-
-    // Change C64 Pot mode
-    uni_platform_unijoysticle_c64_pot_mode_t mode = (uni_platform_unijoysticle_c64_pot_mode_t)(uintptr_t)m;
-
-    if (_pot_mode == mode) {
-        goto exit;
-    }
-
-    _pot_mode = mode;
-    set_c64_pot_mode_to_nvs(mode);
-
-    gpio_config_t io_conf = {0};
-
-    if (mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_3BUTTONS ||
-        mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_5BUTTONS) {
-        if (_sync_task == NULL) {
-            // Nothing to do. "rumble" was not initialized.
-            goto exit;
-        }
-        for (int i = 0; i < UNI_PLATFORM_UNIJOYSTICLE_SYNC_IRQ_MAX; i++) {
-            int sync_irq = gpio_config_univ2c64.sync_irq[i];
-            if (sync_irq == -1)
-                continue;
-            io_conf.intr_type = GPIO_INTR_DISABLE;
-            io_conf.mode = GPIO_MODE_INPUT;
-            io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
-            // GPIOs 34~39 don't have internal Pull-up resistors.
-            io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
-            io_conf.pin_bit_mask = BIT64(sync_irq);
-            ESP_ERROR_CHECK(gpio_config(&io_conf));
-
-            // "i" must match EVENT_SYNC_IRQ_0, etc.
-            gpio_isr_handler_remove(sync_irq);
-        }
-        vTaskDelete(_sync_task);
-        _sync_task = NULL;
-
-    } else if (mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_RUMBLE) {
-        if (_sync_task != NULL) {
-            // Nothing to do. "rumble" / "paddle" already enabled.
-            goto exit;
-        }
-
-        if (_sync_irq_group == NULL) {
-            _sync_irq_group = xEventGroupCreate();
-        } else {
-            xEventGroupClearBits(_sync_irq_group, BIT(EVENT_SYNC_IRQ_0) | BIT(EVENT_SYNC_IRQ_1));
-        }
-        xTaskCreatePinnedToCore(sync_irq_event_task, "bp.uni.sync_irq", 2048, NULL, TASK_SYNC_IRQ_PRIO, &_sync_task,
-                                POT_TASK_CPU);
-
-        // Sync IRQs
-        for (int i = 0; i < UNI_PLATFORM_UNIJOYSTICLE_SYNC_IRQ_MAX; i++) {
-            gpio_num_t gpio = gpio_config_univ2c64.sync_irq[i];
-            if (gpio == -1)
-                continue;
-
-            // Set Interrupt handler
-            io_conf.intr_type = GPIO_INTR_NEGEDGE;
-            io_conf.mode = GPIO_MODE_INPUT;
-            io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
-            // GPIOs 34~39 don't have internal Pull-up resistors.
-            io_conf.pull_up_en = (gpio < GPIO_NUM_34) ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
-            io_conf.pin_bit_mask = BIT64(gpio);
-            ESP_ERROR_CHECK(gpio_config(&io_conf));
-            // "i" must match EVENT_SYNC_IRQ_0, etc.
-            ESP_ERROR_CHECK(gpio_isr_handler_add(gpio, gpio_isr_handler_sync, (void*)(uintptr_t)i));
-        }
-    } else if (mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_PADDLE) {
-        // Sync IRQs
-        for (int i = 0; i < 1; i++) {
-            gpio_num_t gpio = gpio_config_univ2c64.sync_irq[i];
-            if (gpio == -1)
-                continue;
-
-            // Set Interrupt handler
-            io_conf.intr_type = GPIO_INTR_NEGEDGE;
-            io_conf.mode = GPIO_MODE_INPUT;
-            io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
-            // GPIOs 34~39 don't have internal Pull-up resistors.
-            io_conf.pull_up_en = (gpio < GPIO_NUM_34) ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
-            io_conf.pin_bit_mask = BIT64(gpio);
-            ESP_ERROR_CHECK(gpio_config(&io_conf));
-            // "i" must match EVENT_SYNC_IRQ_0, etc.
-            ESP_ERROR_CHECK(gpio_isr_handler_add(gpio, gpio_isr_handler_paddle, (void*)(uintptr_t)i));
-        }
-    } else {
-        loge("unijoysticle: unsupported gamepad mode: %d\n", mode);
-    }
-
-exit:
-    // Kill itself
-    vTaskDelete(NULL);
-}
-
 static void process_5button(uni_hid_device_t* d, uni_gamepad_seat_t seat, uint8_t misc_buttons) {
+    ARG_UNUSED(d);
     if (misc_buttons & MISC_BUTTON_SELECT) {
         if (seat & GAMEPAD_SEAT_A) {
             uni_gpio_set_level(gpio_config_univ2c64.port_a[UNI_PLATFORM_UNIJOYSTICLE_JOY_UP], 1);
@@ -368,6 +448,9 @@ static void process_5button(uni_hid_device_t* d, uni_gamepad_seat_t seat, uint8_
 }
 
 static void process_paddle(uni_hid_device_t* d, uni_gamepad_seat_t seat, uint8_t misc_buttons) {
+    ARG_UNUSED(d);
+    ARG_UNUSED(seat);
+    ARG_UNUSED(misc_buttons);
 #if 0
     // Disabled
 
@@ -403,39 +486,19 @@ static void process_paddle(uni_hid_device_t* d, uni_gamepad_seat_t seat, uint8_t
 // Variant overrides
 //
 
-static void set_gpio_level_for_pot_c64(gpio_num_t gpio_num, bool level) {
-    if (_pot_mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_3BUTTONS ||
-        _pot_mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_5BUTTONS) {
-        // C64 uses pull-ups for Pot-x, Pot-y, so the value needs to be "inverted" to be off.
-        uni_gpio_set_level(gpio_num, !level);
-    } else if (_pot_mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_RUMBLE) {
-        // Leave it disabled to allow the SYNC to reach ESP32 without interference.
-        uni_gpio_set_level(gpio_num, level);
-    } else if (_pot_mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_PADDLE) {
-        // do nothing
-    } else {
-        loge("unijoysticle: unsupported pot_level mode: %d\n", _pot_mode);
-    }
-}
-
 static void on_init_complete_c64(void) {
     int mode = get_c64_pot_mode_from_nvs();
-    uni_platform_unijoysticle_c64_set_pot_mode(mode);
+    if (mode <= UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_INVALID ||
+        mode >= UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_COUNT) {
+        loge("unijoysticle c64: invalid NVS pot mode %d, defaulting to 3buttons\n", mode);
+        mode = UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_3BUTTONS;
+    }
 
-    // set_pot_mode runs from a different Core, so, wait until _pot_mode is defined
-    // before calling set_gpio_level_for_pot_c64, which reads _pot_mode.
-    while (_pot_mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_INVALID)
-        vTaskDelay(pdMS_TO_TICKS(50));
-
-    set_gpio_level_for_pot_c64(gpio_config_univ2c64.port_a[UNI_PLATFORM_UNIJOYSTICLE_JOY_BUTTON2], 0);
-    set_gpio_level_for_pot_c64(gpio_config_univ2c64.port_a[UNI_PLATFORM_UNIJOYSTICLE_JOY_BUTTON3], 0);
-
-    set_gpio_level_for_pot_c64(gpio_config_univ2c64.port_b[UNI_PLATFORM_UNIJOYSTICLE_JOY_BUTTON2], 0);
-    set_gpio_level_for_pot_c64(gpio_config_univ2c64.port_b[UNI_PLATFORM_UNIJOYSTICLE_JOY_BUTTON3], 0);
+    uni_platform_unijoysticle_c64_set_pot_mode((uni_platform_unijoysticle_c64_pot_mode_t)mode);
 }
 
 static bool process_gamepad_misc_buttons_c64(uni_hid_device_t* d, uni_gamepad_seat_t seat, uint8_t misc_buttons) {
-    int mode = get_c64_pot_mode_from_nvs();
+    uni_platform_unijoysticle_c64_pot_mode_t mode = (uni_platform_unijoysticle_c64_pot_mode_t)atomic_load(&s_pot_mode);
 
     // Return true only if "select" and/or "start" were processed.
     if (mode == UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_5BUTTONS) {
@@ -450,25 +513,7 @@ static bool process_gamepad_misc_buttons_c64(uni_hid_device_t* d, uni_gamepad_se
     return false;
 }
 
-//
-// Public
-//
-
-void uni_platform_unijoysticle_c64_set_pot_mode(uni_platform_unijoysticle_c64_pot_mode_t mode) {
-    xTaskCreatePinnedToCore(set_pot_mode_from_cpu, "bp.uni.init_pot", 4096, (void*)(uintptr_t)mode, TASK_SYNC_IRQ_PRIO,
-                            NULL, POT_TASK_CPU);
-}
-
-void uni_platform_unijoysticle_c64_version(void) {
-    int mode = get_c64_pot_mode_from_nvs();
-    if (mode < 0 || mode >= UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_COUNT) {
-        logi("\tPot mode: invalid (%d)\n", mode);
-        return;
-    }
-    logi("\tPot mode: %s\n", c64_pot_modes[mode]);
-}
-
-void register_console_cmds_c64(void) {
+static void register_console_cmds_c64(void) {
     c64_pot_mode_args.value =
         arg_str1(NULL, NULL, "<mode>", "valid options: '3buttons', '5buttons', 'rumble' or 'paddle'");
     c64_pot_mode_args.end = arg_end(2);
@@ -486,13 +531,67 @@ void register_console_cmds_c64(void) {
     ESP_ERROR_CHECK(esp_console_cmd_register(&c64_pot_mode));
 }
 
+//
+// Public
+//
+
+void uni_platform_unijoysticle_c64_set_pot_mode(uni_platform_unijoysticle_c64_pot_mode_t mode) {
+    if (mode <= UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_INVALID ||
+        mode >= UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_COUNT) {
+        loge("unijoysticle c64: invalid pot mode: %d\n", mode);
+        return;
+    }
+
+    if (s_pot_mode_mutex == NULL) {
+        s_pot_mode_mutex = xSemaphoreCreateMutexStatic(&s_pot_mode_mutex_buf);
+    }
+
+    xSemaphoreTake(s_pot_mode_mutex, portMAX_DELAY);
+
+    struct pot_mode_task_ctx ctx = {
+        .mode = mode,
+        .done_sem = xSemaphoreCreateBinary(),
+    };
+    if (ctx.done_sem == NULL) {
+        loge("unijoysticle c64: failed to create pot mode semaphore\n");
+        xSemaphoreGive(s_pot_mode_mutex);
+        return;
+    }
+
+    if (xTaskCreatePinnedToCore(set_pot_mode_from_cpu, "bp.uni.init_pot", 4096, &ctx, TASK_SYNC_IRQ_PRIO, NULL,
+                                POT_TASK_CPU) != pdPASS) {
+        loge("unijoysticle c64: failed to create pot mode task\n");
+        vSemaphoreDelete(ctx.done_sem);
+        xSemaphoreGive(s_pot_mode_mutex);
+        return;
+    }
+
+    xSemaphoreTake(ctx.done_sem, portMAX_DELAY);
+    vSemaphoreDelete(ctx.done_sem);
+    xSemaphoreGive(s_pot_mode_mutex);
+}
+
+void uni_platform_unijoysticle_c64_version(void) {
+    int mode = get_c64_pot_mode_from_nvs();
+    if (mode < 0 || mode >= UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_COUNT) {
+        logi("\tPot mode: invalid (%d)\n", mode);
+        return;
+    }
+    logi("\tPot mode: %s\n", c64_pot_modes[mode]);
+}
+
 const struct uni_platform_unijoysticle_variant* uni_platform_unijoysticle_c64_create_variant(void) {
+    if (s_pot_mode_mutex == NULL) {
+        s_pot_mode_mutex = xSemaphoreCreateMutexStatic(&s_pot_mode_mutex_buf);
+    }
+
     static const struct uni_platform_unijoysticle_variant variant = {
         .name = "2 C64",
         .gpio_config = &gpio_config_univ2c64,
         .flags = 0, /* Quadrature mouse not supported */
         .supported_modes =
             UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_NORMAL | UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_TWINSTICK,
+        .print_version = uni_platform_unijoysticle_c64_version,
         .on_init_complete = on_init_complete_c64,
         .register_console_cmds = register_console_cmds_c64,
         .process_gamepad_misc_buttons = process_gamepad_misc_buttons_c64,
