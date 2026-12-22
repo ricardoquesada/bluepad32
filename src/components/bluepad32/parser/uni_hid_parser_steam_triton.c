@@ -62,6 +62,7 @@
 #include "controller/uni_controller.h"
 #include "controller/uni_gamepad.h"
 #include "parser/uni_hid_parser.h"
+#include "parser/uni_hid_parser_rumble.h"
 #include "uni_common.h"
 #include "uni_hid_device.h"
 #include "uni_log.h"
@@ -110,12 +111,10 @@ typedef struct {
     uint8_t stream_report_id;
     bool notify_registered;
     bool conn_timer_active;
-    bool rumble_timer_active;
     gatt_client_service_t service;
     gatt_client_characteristic_t notify_chr;
     gatt_client_notification_t notify_registration;
     btstack_timer_source_t conn_timer;
-    btstack_timer_source_t rumble_timer;
 } steam_triton_instance_t;
 
 _Static_assert(sizeof(steam_triton_instance_t) < HID_DEVICE_MAX_PARSER_DATA, "steam_triton_instance_t too large");
@@ -155,13 +154,6 @@ static void stop_conn_timer(steam_triton_instance_t* ins) {
     if (ins->conn_timer_active) {
         btstack_run_loop_remove_timer(&ins->conn_timer);
         ins->conn_timer_active = false;
-    }
-}
-
-static void stop_rumble_timer(steam_triton_instance_t* ins) {
-    if (ins->rumble_timer_active) {
-        btstack_run_loop_remove_timer(&ins->rumble_timer);
-        ins->rumble_timer_active = false;
     }
 }
 
@@ -238,14 +230,20 @@ static void send_rumble_now(uni_hid_device_t* d, uint8_t weak_magnitude, uint8_t
     }
 }
 
-static void rumble_timer_cb(btstack_timer_source_t* ts) {
-    uni_hid_device_t* d = (uni_hid_device_t*)btstack_run_loop_get_timer_context(ts);
-    if (!d)
-        return;
-    steam_triton_instance_t* ins = get_triton_instance(d);
-    btstack_run_loop_remove_timer(ts);
-    ins->rumble_timer_active = false;
+static uni_rumble_result_t triton_start_rumble_now(struct uni_hid_device_s* d,
+                                                   uint8_t weak_magnitude,
+                                                   uint8_t strong_magnitude,
+                                                   uint8_t trigger_left,
+                                                   uint8_t trigger_right) {
+    ARG_UNUSED(trigger_left);
+    ARG_UNUSED(trigger_right);
+    send_rumble_now(d, weak_magnitude, strong_magnitude);
+    return UNI_RUMBLE_OK;
+}
+
+static uni_rumble_result_t triton_stop_rumble_now(struct uni_hid_device_s* d) {
     send_rumble_now(d, 0, 0);
+    return UNI_RUMBLE_OK;
 }
 
 static int32_t triton_scale_stick(int16_t raw, bool invert) {
@@ -554,7 +552,7 @@ void uni_hid_parser_steam_triton_deinit(struct uni_hid_device_s* d) {
         return;
     steam_triton_instance_t* ins = get_triton_instance(d);
     stop_conn_timer(ins);
-    stop_rumble_timer(ins);
+    uni_hid_parser_rumble_stop_timers(d);
     if (ins->notify_registered) {
         gatt_client_stop_listening_for_characteristic_value_updates(&ins->notify_registration);
         ins->notify_registered = false;
@@ -569,6 +567,7 @@ void uni_hid_parser_steam_triton_setup(struct uni_hid_device_s* d) {
     steam_triton_instance_t* ins = get_triton_instance(d);
     uni_hid_parser_steam_triton_deinit(d);
     memset(ins, 0, sizeof(*ins));
+    uni_hid_parser_rumble_init(d, triton_start_rumble_now, triton_stop_rumble_now);
 
     d->controller.klass = UNI_CONTROLLER_CLASS_GAMEPAD;
 
@@ -619,23 +618,16 @@ void uni_hid_parser_steam_triton_play_dual_rumble(struct uni_hid_device_s* d,
                                                   uint16_t duration_ms,
                                                   uint8_t weak_magnitude,
                                                   uint8_t strong_magnitude) {
-    if (!d)
+    // Guard synthetic/stack devices (`d->conn.handle == UNI_BT_CONN_HANDLE_INVALID`) so
+    // callers without a live BLE connection cannot link timers into BTstack's run loop.
+    if (!d || d->conn.handle == UNI_BT_CONN_HANDLE_INVALID)
         return;
-    steam_triton_instance_t* ins = get_triton_instance(d);
-    stop_rumble_timer(ins);
 
-    if ((weak_magnitude == 0 && strong_magnitude == 0) || duration_ms == 0) {
-        send_rumble_now(d, 0, 0);
-        return;
+    if (weak_magnitude == 0 && strong_magnitude == 0) {
+        duration_ms = 0;
     }
-
-    send_rumble_now(d, weak_magnitude, strong_magnitude);
-    uint32_t total_ms = (uint32_t)start_delay_ms + (uint32_t)duration_ms;
-    btstack_run_loop_set_timer_context(&ins->rumble_timer, d);
-    btstack_run_loop_set_timer_handler(&ins->rumble_timer, &rumble_timer_cb);
-    btstack_run_loop_set_timer(&ins->rumble_timer, total_ms);
-    btstack_run_loop_add_timer(&ins->rumble_timer);
-    ins->rumble_timer_active = true;
+    uni_hid_parser_rumble_play_dual(d, start_delay_ms, duration_ms, weak_magnitude, strong_magnitude,
+                                    triton_start_rumble_now, triton_stop_rumble_now);
 }
 
 int uni_hid_parser_steam_triton_device_extra_info(const struct uni_hid_device_s* d, char* buf, size_t len) {

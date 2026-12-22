@@ -140,14 +140,14 @@ static void jx_05_parse_usage(uni_hid_device_t* d,
 }
 
 void uni_hid_parser_keyboard_setup(uni_hid_device_t* d) {
-    uni_hid_device_set_ready_complete(d);
-
     keyboard_instance_t* ins = get_keyboard_instance(d);
     memset(ins, 0, sizeof(*ins));
     ins->using_jx_05 = (d->vendor_id == JX_05_VID && d->product_id == JX_05_PID);
     if (ins->using_jx_05) {
         ins->jx_05.ready_to_process = true;
     }
+
+    uni_hid_device_set_ready_complete(d);
 }
 
 void uni_hid_parser_keyboard_parse_input_report(struct uni_hid_device_s* d, const uint8_t* report, uint16_t len) {
@@ -185,6 +185,10 @@ void uni_hid_parser_keyboard_parse_usage(uni_hid_device_t* d,
     switch (usage_page) {
         case HID_USAGE_PAGE_KEYBOARD_KEYPAD:
             if (value) {
+                if (usage == HID_USAGE_KB_NONE) {
+                    // Empty array slot (0x00 = No Event); do not append into pressed_keys[].
+                    break;
+                }
                 if (usage < HID_USAGE_KB_LEFT_CONTROL) {
                     if (idx >= UNI_KEYBOARD_PRESSED_KEYS_MAX) {
                         loge("Keyboard: Reached max keyboard keys, skipping page: %d, usage: %d, value: %d\n",

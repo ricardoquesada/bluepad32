@@ -463,9 +463,12 @@ static void ds4_parse_input_report_11(uni_hid_device_t* d, const ds4_input_repor
         ctl->gamepad.accel[i] = (float)calib_data * (UNI_STANDARD_GRAVITY / (float)DS4_ACC_RES_PER_G);
     }
 
-    // Value goes from 0 to 10. Make it from 0 to 250.
-    // The +1 is to avoid having a value of 0, which means "battery unavailable".
-    ctl->battery = (r->status[0] & DS4_STATUS_BATTERY_CAPACITY) * 25 + 1;
+    // Value goes from 0 to 10 (clamped to 10 so unexpected nibbles 11..15 cannot wrap uint8_t).
+    // The +1 avoids having a value of 0, which means "battery unavailable".
+    uint8_t battery_level = r->status[0] & DS4_STATUS_BATTERY_CAPACITY;
+    if (battery_level > 10)
+        battery_level = 10;
+    ctl->battery = battery_level * 25 + 1;
 
     if (d->child) {
         ds4_parse_mouse(d->child, r);
@@ -560,7 +563,7 @@ void uni_hid_parser_ds4_parse_feature_report(uni_hid_device_t* d, const uint8_t*
             ins->gyro_calib_data[0].bias = 0;
             ins->gyro_calib_data[0].sens_numer = speed_2x * DS4_GYRO_RES_PER_DEG_S;
             ins->gyro_calib_data[0].sens_denom =
-                abs(r->gyro_pitch_plus - r->gyro_pitch_bias) + abs(r->gyro_pitch_minus + r->gyro_pitch_bias);
+                abs(r->gyro_pitch_plus - r->gyro_pitch_bias) + abs(r->gyro_pitch_minus - r->gyro_pitch_bias);
 
             ins->gyro_calib_data[1].bias = 0;
             ins->gyro_calib_data[1].sens_numer = speed_2x * DS4_GYRO_RES_PER_DEG_S;

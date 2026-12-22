@@ -388,6 +388,10 @@ static void uni_steam_handle_gatt_client_event(uint8_t packet_type, uint16_t cha
                         // gap_disconnect(connection_handle);
                         break;
                     }
+                    if (ins->service.start_group_handle == 0) {
+                        loge("Steam: SERVICE_QUERY_RESULT - Steam service not found.\n");
+                        break;
+                    }
                     // service query complete, look for characteristic report
                     ins->query_state = STATE_QUERY_CHARACTERISTIC_REPORT;
                     gatt_client_discover_characteristics_for_service_by_uuid128(uni_steam_handle_gatt_client_event,
@@ -407,6 +411,10 @@ static void uni_steam_handle_gatt_client_event(uint8_t packet_type, uint16_t cha
                         loge("Steam: SERVICE_QUERY_RESULT - Error status %x.\n", att_status);
                         // Should disconnect (?)
                         // gap_disconnect(connection_handle);
+                        break;
+                    }
+                    if (ins->characteristic_report.value_handle == 0) {
+                        loge("Steam: CHARACTERISTIC_QUERY_RESULT - Report characteristic not found.\n");
                         break;
                     }
                     gatt_client_write_value_of_characteristic(uni_steam_handle_gatt_client_event, con_handle,

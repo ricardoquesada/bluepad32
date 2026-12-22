@@ -488,7 +488,7 @@ static void process_reply_read_spi_dump(struct uni_hid_device_s* d, const uint8_
 #if ENABLE_SPI_FLASH_DUMP
     ARG_UNUSED(len);
     switch_instance_t* ins = get_switch_instance(d);
-    uint32_t addr = data[0] | data[1] << 8 | data[2] << 16 | data[3] << 24;
+    uint32_t addr = little_endian_read_32(data, 0);
     int chunk_size = data[4];
 
     if (chunk_size != SWITCH_DUMP_ROM_DATA_SIZE) {
@@ -718,7 +718,7 @@ static void process_reply_spi_flash_read(struct uni_hid_device_s* d, const struc
         loge("Switch: SPI flash read mem_len=%d exceeds packet len=%d\n", mem_len, len);
         return;
     }
-    uint32_t addr = r->data[0] | r->data[1] << 8 | r->data[2] << 16 | r->data[3] << 24;
+    uint32_t addr = little_endian_read_32(r->data, 0);
 
     logd("Switch: Reading from %#x, mem len=%d, struct size=%d, report size=%d\n", addr, mem_len, sizeof(*r), len);
 
@@ -1091,7 +1091,6 @@ static void fsm_dump_rom(struct uni_hid_device_s* d) {
 #else
     switch_instance_t* ins = get_switch_instance(d);
     ins->state = STATE_DUMP_FLASH;
-    btstack_run_loop_remove_timer(&ins->setup_timer);
     process_fsm(d);
 #endif  // ENABLE_SPI_FLASH_DUMP
 }
@@ -1223,15 +1222,22 @@ static void fsm_update_led(struct uni_hid_device_s* d) {
     set_led(d, ins->gamepad_seat);
 }
 
+static void arm_setup_timer(struct uni_hid_device_s* d) {
+    switch_instance_t* ins = get_switch_instance(d);
+    btstack_run_loop_remove_timer(&ins->setup_timer);
+    btstack_run_loop_set_timer_context(&ins->setup_timer, d);
+    btstack_run_loop_set_timer_handler(&ins->setup_timer, &switch_setup_timeout_callback);
+    btstack_run_loop_set_timer(&ins->setup_timer, SWITCH_SETUP_TIMEOUT_MS);
+    btstack_run_loop_add_timer(&ins->setup_timer);
+}
+
 static void fsm_ready(struct uni_hid_device_s* d) {
     switch_instance_t* ins = get_switch_instance(d);
 
     ins->state = STATE_READY;
+    btstack_run_loop_remove_timer(&ins->setup_timer);
     logi("Switch: gamepad is ready!\n");
     uni_hid_device_set_ready_complete(d);
-
-    // So that it can end gracefully, disabling the timer
-    process_fsm(d);
 }
 
 static void process_fsm(struct uni_hid_device_s* d) {
@@ -1241,43 +1247,47 @@ static void process_fsm(struct uni_hid_device_s* d) {
     switch (ins->state) {
         case STATE_SETUP:
             logd("STATE_SETUP\n");
-            btstack_run_loop_set_timer_context(&ins->setup_timer, d);
-            btstack_run_loop_set_timer_handler(&ins->setup_timer, &switch_setup_timeout_callback);
-            btstack_run_loop_set_timer(&ins->setup_timer, SWITCH_SETUP_TIMEOUT_MS);
-            btstack_run_loop_add_timer(&ins->setup_timer);
-
+            arm_setup_timer(d);
             fsm_request_device_info(d);
             break;
         case STATE_REQ_DEV_INFO:
             logd("STATE_REQ_DEV_INFO\n");
+            arm_setup_timer(d);
             fsm_read_factory_stick_calibration(d);
             break;
         case STATE_READ_FACTORY_STICK_CALIBRATION:
             logd("STATE_READ_FACTORY_STICK_CALIBRATION\n");
+            arm_setup_timer(d);
             fsm_read_user_stick_calibration(d);
             break;
         case STATE_READ_USER_STICK_CALIBRATION:
             logd("STATE_READ_USER_STICK_CALIBRATION\n");
+            arm_setup_timer(d);
             fsm_read_factory_imu_calibration(d);
             break;
         case STATE_READ_FACTORY_IMU_CALIBRATION:
             logd("STATE_READ_FACTORY_IMU_CALIBRATION\n");
+            arm_setup_timer(d);
             fsm_set_full_report(d);
             break;
         case STATE_SET_FULL_REPORT:
             logd("STATE_SET_FULL_REPORT\n");
+            arm_setup_timer(d);
             fsm_enable_imu(d);
             break;
         case STATE_ENABLE_IMU:
             logd("STATE_ENABLE_IMU\n");
+            arm_setup_timer(d);
             fsm_enable_vibration(d);
             break;
         case STATE_ENABLE_VIBRATION:
             logd("STATE_ENABLE_VIBRATION\n");
+            arm_setup_timer(d);
             fsm_dump_rom(d);
             break;
         case STATE_DUMP_FLASH:
             logd("STATE_DUMP_FLASH\n");
+            arm_setup_timer(d);
             fsm_update_led(d);
             break;
         case STATE_UPDATE_LED:
@@ -1289,7 +1299,7 @@ static void process_fsm(struct uni_hid_device_s* d) {
             btstack_run_loop_remove_timer(&ins->setup_timer);
             break;
         default:
-            loge("Switch: unexpected state: 0x%02x\n", ins->mode);
+            loge("Switch: unexpected state: 0x%02x\n", ins->state);
             break;
     }
 }

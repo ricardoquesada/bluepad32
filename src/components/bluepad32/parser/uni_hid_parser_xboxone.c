@@ -90,12 +90,23 @@ typedef struct xboxone_instance_s {
     // until the asynchronous GATT write completes.
     struct xboxone_ff_report rumble_report[2];
     uint8_t rumble_report_idx;
+    // Cached unmapped state preserved across separate Xbox One HID Report IDs
+    // (0x01 gamepad, 0x02 Guide/Home button, 0x04 battery).
+    uni_gamepad_t cached_gamepad;
+    uint8_t cached_battery;
+    uint8_t cached_home_pressed;
+    bool report_started;
 } xboxone_instance_t;
 
 _Static_assert(sizeof(xboxone_instance_t) < HID_DEVICE_MAX_PARSER_DATA, "Xbox one instance too big");
 
 static xboxone_instance_t* get_xboxone_instance(uni_hid_device_t* d) {
     return (xboxone_instance_t*)&d->parser_data[0];
+}
+
+static bool xboxone_is_ble_connection(const uni_hid_device_t* d) {
+    return gap_get_connection_type(d->conn.handle) == GAP_CONNECTION_LE ||
+           d->conn.protocol == UNI_BT_CONN_PROTOCOL_BLE || (d->hids_cid != 0 && d->hids_cid != 0xffff);
 }
 
 static uni_rumble_result_t xboxone_stop_rumble_now(struct uni_hid_device_s* d) {
@@ -117,7 +128,7 @@ static uni_rumble_result_t xboxone_stop_rumble_now(struct uni_hid_device_s* d) {
         .loop_count = 0,
     };
 
-    if (ins->version == XBOXONE_FIRMWARE_V5) {
+    if (xboxone_is_ble_connection(d)) {
         status = hids_host_send_write_report(d->hids_cid, XBOX_RUMBLE_REPORT_ID, HID_REPORT_TYPE_OUTPUT,
                                              &ff->enable_actuators,  // skip the first two bytes,
                                              sizeof(*ff) - 2         // subtract the 2 bytes from total
@@ -174,7 +185,7 @@ static uni_rumble_result_t xboxone_start_rumble_now(struct uni_hid_device_s* d,
                            // the max 65535 ms accepted for duration: 255 * 10ms * 26 = 66300ms
     };
 
-    if (ins->version == XBOXONE_FIRMWARE_V5) {
+    if (xboxone_is_ble_connection(d)) {
         status = hids_host_send_write_report(d->hids_cid, XBOX_RUMBLE_REPORT_ID, HID_REPORT_TYPE_OUTPUT,
                                              &ff->enable_actuators,  // skip the first two bytes,
                                              sizeof(*ff) - 2         // subtract the 2 bytes from total
@@ -215,6 +226,8 @@ static void parse_usage_firmware_v3_1(uni_hid_device_t* d,
                     break;
                 case HID_USAGE_AXIS_Z:
                     ctl->gamepad.brake = uni_hid_parser_process_pedal(globals, value);
+                    if (ctl->gamepad.brake >= TRIGGER_BUTTON_THRESHOLD)
+                        ctl->gamepad.buttons |= BUTTON_TRIGGER_L;
                     break;
                 case HID_USAGE_AXIS_RX:
                     ctl->gamepad.axis_rx = uni_hid_parser_process_axis(globals, value);
@@ -224,6 +237,8 @@ static void parse_usage_firmware_v3_1(uni_hid_device_t* d,
                     break;
                 case HID_USAGE_AXIS_RZ:
                     ctl->gamepad.throttle = uni_hid_parser_process_pedal(globals, value);
+                    if (ctl->gamepad.throttle >= TRIGGER_BUTTON_THRESHOLD)
+                        ctl->gamepad.buttons |= BUTTON_TRIGGER_R;
                     break;
                 case HID_USAGE_HAT:
                     hat = uni_hid_parser_process_hat(globals, value);
@@ -247,9 +262,12 @@ static void parse_usage_firmware_v3_1(uni_hid_device_t* d,
 
         case HID_USAGE_PAGE_GENERIC_DEVICE_CONTROLS:
             switch (usage) {
-                case HID_USAGE_BATTERY_STRENGTH:
-                    ctl->battery = value;
+                case HID_USAGE_BATTERY_STRENGTH: {
+                    xboxone_instance_t* ins_bat = get_xboxone_instance(d);
+                    ctl->battery = (uint8_t)value;
+                    ins_bat->cached_battery = ctl->battery;
                     break;
+                }
                 default:
                     logi("Xbox: Unsupported page: 0x%04x, usage: 0x%04x, value=0x%x\n", usage_page, usage, value);
                     break;
@@ -398,9 +416,12 @@ static void parse_usage_firmware_v4_v5(uni_hid_device_t* d,
 
         case HID_USAGE_PAGE_GENERIC_DEVICE_CONTROLS:
             switch (usage) {
-                case HID_USAGE_BATTERY_STRENGTH:
-                    ctl->battery = value;
+                case HID_USAGE_BATTERY_STRENGTH: {
+                    xboxone_instance_t* ins_bat = get_xboxone_instance(d);
+                    ctl->battery = (uint8_t)value;
+                    ins_bat->cached_battery = ctl->battery;
                     break;
+                }
                 default:
                     logi("Xbox: Unsupported page: 0x%04x, usage: 0x%04x, value=0x%x\n", usage_page, usage, value);
                     break;
@@ -480,6 +501,17 @@ static void parse_usage_firmware_v4_v5(uni_hid_device_t* d,
                     if (value)
                         ctl->gamepad.misc_buttons |= MISC_BUTTON_CAPTURE;
                     break;
+                case HID_USAGE_AC_HOME:  // Xbox Guide button (Report ID 0x02 on FW 4.8)
+                    if (globals->report_id == 0x02) {
+                        ins->cached_home_pressed = (value != 0) ? 1 : 0;
+                        if (value)
+                            ctl->gamepad.misc_buttons |= MISC_BUTTON_SYSTEM;
+                        else
+                            ctl->gamepad.misc_buttons &= ~MISC_BUTTON_SYSTEM;
+                    } else if (value) {
+                        ctl->gamepad.misc_buttons |= MISC_BUTTON_SYSTEM;
+                    }
+                    break;
                 case HID_USAGE_AC_BACK:  // Back in v4.8 (not v5.x)
                     if (value)
                         ctl->gamepad.misc_buttons |= MISC_BUTTON_SELECT;
@@ -543,11 +575,15 @@ void uni_hid_parser_xboxone_setup(uni_hid_device_t* d) {
 }
 
 void uni_hid_parser_xboxone_init_report(uni_hid_device_t* d) {
-    // Reset old state. Each report contains a full-state.
+    xboxone_instance_t* ins = get_xboxone_instance(d);
     uni_controller_t* ctl = &d->controller;
-    memset(ctl, 0, sizeof(*ctl));
 
+    // Restore cached unmapped gamepad & battery state rather than wiping it so separate
+    // Report IDs (0x02 Guide button, 0x04 battery) do not zero out held sticks/buttons.
+    ins->report_started = false;
     ctl->klass = UNI_CONTROLLER_CLASS_GAMEPAD;
+    ctl->gamepad = ins->cached_gamepad;
+    ctl->battery = ins->cached_battery;
 }
 
 void uni_hid_parser_xboxone_parse_usage(uni_hid_device_t* d,
@@ -556,12 +592,27 @@ void uni_hid_parser_xboxone_parse_usage(uni_hid_device_t* d,
                                         uint16_t usage,
                                         int32_t value) {
     xboxone_instance_t* ins = get_xboxone_instance(d);
+
+    if (!ins->report_started) {
+        ins->report_started = true;
+        // Report ID 0x01 (or synthetic report_id == 0) carries a full gamepad snapshot:
+        // reset gamepad fields while preserving battery and Report ID 0x02 Guide button state.
+        if (globals->report_id == 0 || globals->report_id == 0x01) {
+            memset(&d->controller.gamepad, 0, sizeof(d->controller.gamepad));
+            if (globals->report_id == 0x01 && ins->cached_home_pressed) {
+                d->controller.gamepad.misc_buttons |= MISC_BUTTON_SYSTEM;
+            }
+        }
+    }
+
     if (ins->version == XBOXONE_FIRMWARE_V3_1) {
         parse_usage_firmware_v3_1(d, globals, usage_page, usage, value);
     } else {
         // Valid for v4 and v5
         parse_usage_firmware_v4_v5(d, globals, usage_page, usage, value);
     }
+
+    ins->cached_gamepad = d->controller.gamepad;
 }
 
 void uni_hid_parser_xboxone_play_dual_rumble(struct uni_hid_device_s* d,

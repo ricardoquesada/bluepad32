@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "parser/uni_hid_parser_ds3.h"
 
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -73,12 +74,11 @@ typedef struct __attribute((packed)) {
     uint8_t motor_left_force;      // 0-255
     uint8_t padding1[4];
     uint8_t player_leds;
-    uint8_t led4[5];  // 0xff, 0x27, 0x10, 0x00, 0x32,
-    uint8_t led3[5];  // ditto above
-    uint8_t led2[5];  // ditto above
-    uint8_t led1[5];  // ditto above
+    uint8_t leds[4][5];  // LED4, LED3, LED2, LED1: 0xff, 0x27, 0x10, 0x00, 0x32
     uint8_t reserved[5];
 } ds3_output_report_t;
+
+_Static_assert(sizeof(ds3_output_report_t) == 37, "Invalid DS3 output report size");
 
 typedef struct __attribute((packed)) {
     uint8_t report_id;
@@ -139,13 +139,13 @@ static void ds3_send_output_report(uni_hid_device_t* d, ds3_output_report_t* out
     out->report_id = 0x01;
 
     // Default LEDs configuration.
-    static const uint8_t leds[] = {
-        0xff, 0x27, 0x10, 0x00, 0x32,  // Led4
-        0xff, 0x27, 0x10, 0x00, 0x32,  // Led3
-        0xff, 0x27, 0x10, 0x00, 0x32,  // Led2
-        0xff, 0x27, 0x10, 0x00, 0x32,  // Led1
+    static const uint8_t leds[4][5] = {
+        {0xff, 0x27, 0x10, 0x00, 0x32},  // Led4
+        {0xff, 0x27, 0x10, 0x00, 0x32},  // Led3
+        {0xff, 0x27, 0x10, 0x00, 0x32},  // Led2
+        {0xff, 0x27, 0x10, 0x00, 0x32},  // Led1
     };
-    memcpy(&out->led4, leds, sizeof(leds));
+    memcpy(out->leds, leds, sizeof(out->leds));
 
     ds3_instance_t* ins = get_ds3_instance(d);
     // Sony PS3 controllers expect the report on the control channel
@@ -221,10 +221,11 @@ void uni_hid_parser_ds3_parse_input_report(uni_hid_device_t* d, const uint8_t* r
     }
 
     // Report len should be 49, at least in DS3. Not sure whether clones or older
-    // sixaxis version report the same length. To be safe, only query about the
-    // data that is going to be used.
-    if (len < 30) {
-        loge("ds3: Invalid report length, got: %d\n want: >= 29", len);
+    // sixaxis version report the same length. To be safe, require at least up to
+    // battery_status (byte 30 -> 31 bytes) before accessing report fields.
+    const uint16_t min_len = (uint16_t)(offsetof(ds3_input_report_t, battery_status) + 1);
+    if (len < min_len) {
+        loge("ds3: Invalid report length, got: %d, want: >= %d\n", len, min_len);
         return;
     }
 

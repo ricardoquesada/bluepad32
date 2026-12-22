@@ -45,7 +45,7 @@ void uni_hid_parser_generic_parse_usage(uni_hid_device_t* d,
                     ctl->gamepad.axis_rx = uni_hid_parser_process_axis(globals, value);
                     break;
                 case HID_USAGE_AXIS_RY:  // duplicate of AXIS_RZ
-                    ctl->gamepad.axis_ry = uni_hid_parser_process_pedal(globals, value);
+                    ctl->gamepad.axis_ry = uni_hid_parser_process_axis(globals, value);
                     break;
                 case HID_USAGE_AXIS_RZ:
                     ctl->gamepad.axis_ry = uni_hid_parser_process_axis(globals, value);

@@ -299,11 +299,19 @@ static uni_rumble_result_t stop_rumble_now(uni_hid_device_t* d) {
 }
 
 void uni_hid_parser_sinput_setup(struct uni_hid_device_s* d) {
+    if (!d)
+        return;
+
     sinput_instance_t* ins = get_sinput_instance(d);
     // In case setup runs again on a live instance: unlink its timers before zeroing them.
     uni_hid_parser_sinput_deinit(d);
     memset(ins, 0, sizeof(*ins));
     uni_hid_parser_rumble_init(d, start_rumble_now, stop_rumble_now);
+
+    // Guard synthetic/stack devices (no live HCI connection) so callers that omit deinit()
+    // do not leave stack-allocated timers linked into BTstack's global timer list.
+    if (d->conn.handle == UNI_BT_CONN_HANDLE_INVALID)
+        return;
 
     // Ask for the device's features. The device is "ready" once it answers, or after a timeout for devices that don't.
     const uint8_t cmd = SINPUT_CMD_FEATURES;
@@ -450,19 +458,19 @@ void uni_hid_parser_sinput_parse_input_report(struct uni_hid_device_s* d, const 
     gp->brake = trigger_to_pedal(read_s16(report, IDX_LEFT_TRIGGER));
     gp->throttle = trigger_to_pedal(read_s16(report, IDX_RIGHT_TRIGGER));
 
-    // Battery: 0..100 % -> 0..254. "No battery" (wired) leaves it as "not available".
+    // Battery: 0 = not available, 1 = empty (0%), 255 = full (100%).
     d->controller.klass = UNI_CONTROLLER_CLASS_GAMEPAD;
-    d->controller.battery = 255;
+    d->controller.battery = UNI_CONTROLLER_BATTERY_NOT_AVAILABLE;
     const uint8_t plug = report[IDX_PLUG_STATUS];
     if (plug == PLUG_NO_BATTERY) {
-        d->controller.battery = 255;
+        d->controller.battery = UNI_CONTROLLER_BATTERY_NOT_AVAILABLE;
     } else if (plug == PLUG_CHARGED) {
-        d->controller.battery = 254;
+        d->controller.battery = UNI_CONTROLLER_BATTERY_FULL;
     } else if (plug == PLUG_CHARGING || plug == PLUG_ON_BATTERY) {
         uint8_t pct = report[IDX_CHARGE_LEVEL];
         if (pct > 100)
             pct = 100;
-        d->controller.battery = (uint8_t)(pct * 254 / 100);
+        d->controller.battery = (uint8_t)(UNI_CONTROLLER_BATTERY_EMPTY + ((uint32_t)pct * 254u) / 100u);
     }
 
     // IMU, in Bluepad32's frame (X right, Y up, Z toward the player), which is SDL's sensor frame too: like SDL's

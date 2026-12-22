@@ -172,7 +172,11 @@ void uni_hid_parser_mouse_parse_usage(uni_hid_device_t* d,
                     // printf("delta y old value: %d -> new value: %d\n", value, ctl->mouse.delta_y);
                     break;
                 case HID_USAGE_WHEEL:
-                    ctl->mouse.scroll_wheel = value;
+                    if (value < INT8_MIN)
+                        value = INT8_MIN;
+                    else if (value > INT8_MAX)
+                        value = INT8_MAX;
+                    ctl->mouse.scroll_wheel = (int8_t)value;
                     break;
                 default:
                     logi("Mouse: Unsupported page: 0x%04x, usage: 0x%04x, value=0x%x\n", usage_page, usage, value);
