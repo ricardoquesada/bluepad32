@@ -110,6 +110,11 @@ typedef struct sinput_instance_s {
     btstack_timer_source_t pump_timer;
     btstack_timer_source_t features_timer;
     sinput_cmd_t queue[SINPUT_CMD_QUEUE_LEN];
+    // Double-buffered output report storage for hids_host_send_write_report(), which keeps a raw pointer
+    // until the asynchronous GATT write completes. Alternating slots prevents a retryable write
+    // (ERROR_CODE_COMMAND_DISALLOWED) from overwriting a payload still in flight.
+    uint8_t tx_buf[2][SINPUT_CMD_PAYLOAD_LEN];
+    uint8_t tx_buf_idx;
     uint8_t head;
     uint8_t count;
     uint8_t retries;
@@ -144,18 +149,22 @@ static void on_pump(btstack_timer_source_t* ts) {
         return;
 
     const sinput_cmd_t* c = &ins->queue[ins->head];
-    uint8_t payload[SINPUT_CMD_PAYLOAD_LEN] = {0};
+    uint8_t next_idx = (ins->tx_buf_idx ^ 1) & 1;
+    uint8_t* payload = ins->tx_buf[next_idx];
+    memset(payload, 0, sizeof(ins->tx_buf[next_idx]));
     memcpy(payload, c->data, c->len);
 
     uint8_t status = hids_host_send_write_report(d->hids_cid, SINPUT_REPORT_ID_COMMAND_OUT, HID_REPORT_TYPE_OUTPUT,
-                                                 payload, sizeof(payload));
+                                                 payload, sizeof(ins->tx_buf[next_idx]));
     if (status == ERROR_CODE_COMMAND_DISALLOWED && ins->retries < SINPUT_CMD_MAX_RETRIES) {
         // A previous write is still in flight.
         ins->retries++;
         schedule_pump(d, SINPUT_CMD_RETRY_MS);
         return;
     }
-    if (status != ERROR_CODE_SUCCESS)
+    if (status == ERROR_CODE_SUCCESS)
+        ins->tx_buf_idx = next_idx;
+    else
         logi("SInput: command 0x%02x failed, status=%#x\n", c->data[0], status);
 
     ins->retries = 0;

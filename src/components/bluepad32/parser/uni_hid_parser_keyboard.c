@@ -27,11 +27,17 @@ typedef struct {
 
 typedef struct {
     int pressed_key_index;
+    // Double-buffered LED bitmask storage for BLE hids_host_send_write_report(), which keeps a raw pointer
+    // until the asynchronous GATT write completes.
+    uint8_t led_bitmask[2];
+    uint8_t led_bitmask_idx;
 
     // TODO: JX_05 parser should be moved to its own parser... when the Keyboard parser becomes unmaintainable.
     bool using_jx_05;
     keyboard_jx_05_t jx_05;
 } keyboard_instance_t;
+
+_Static_assert(sizeof(keyboard_instance_t) < HID_DEVICE_MAX_PARSER_DATA, "Keyboard instance too big");
 
 static keyboard_instance_t* get_keyboard_instance(uni_hid_device_t* d) {
     return (keyboard_instance_t*)&d->parser_data[0];
@@ -289,10 +295,15 @@ void uni_hid_parser_keyboard_set_leds(struct uni_hid_device_s* d, uint8_t led_bi
     type = gap_get_connection_type(d->conn.handle);
 
     if (type == GAP_CONNECTION_LE) {
+        keyboard_instance_t* ins = get_keyboard_instance(d);
+        uint8_t next_idx = (ins->led_bitmask_idx ^ 1) & 1;
+        ins->led_bitmask[next_idx] = led_bitmask;
         // TODO: Which is the report Id ? Is it always 1 ?
-        status = hids_host_send_write_report(d->hids_cid, 1, HID_REPORT_TYPE_OUTPUT, &led_bitmask, 1);
+        status = hids_host_send_write_report(d->hids_cid, 1, HID_REPORT_TYPE_OUTPUT, &ins->led_bitmask[next_idx], 1);
         // TODO: If error, it should retry
-        if (status != ERROR_CODE_SUCCESS)
+        if (status == ERROR_CODE_SUCCESS)
+            ins->led_bitmask_idx = next_idx;
+        else
             logi("Keyboard: Failed to send LED report, error=%#x\n", status);
     } else {
         logi("Keyboard: Set LED report not implemented for BR/EDR yet\n");

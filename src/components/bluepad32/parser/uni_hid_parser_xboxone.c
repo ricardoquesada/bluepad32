@@ -86,6 +86,10 @@ struct xboxone_ff_report {
 // xboxone_instance_t represents data used by the Xbox driver instance.
 typedef struct xboxone_instance_s {
     enum xboxone_firmware version;
+    // Double-buffered FF report storage for BLE hids_host_send_write_report(), which keeps a raw pointer
+    // until the asynchronous GATT write completes.
+    struct xboxone_ff_report rumble_report[2];
+    uint8_t rumble_report_idx;
 } xboxone_instance_t;
 
 _Static_assert(sizeof(xboxone_instance_t) < HID_DEVICE_MAX_PARSER_DATA, "Xbox one instance too big");
@@ -97,8 +101,10 @@ static xboxone_instance_t* get_xboxone_instance(uni_hid_device_t* d) {
 static uni_rumble_result_t xboxone_stop_rumble_now(struct uni_hid_device_s* d) {
     uint8_t status;
     xboxone_instance_t* ins = get_xboxone_instance(d);
+    uint8_t next_idx = (ins->rumble_report_idx ^ 1) & 1;
+    struct xboxone_ff_report* ff = &ins->rumble_report[next_idx];
 
-    struct xboxone_ff_report ff = {
+    *ff = (struct xboxone_ff_report){
         .transaction_type = (HID_MESSAGE_TYPE_DATA << 4) | HID_REPORT_TYPE_OUTPUT,
         .report_id = XBOX_RUMBLE_REPORT_ID,
         .enable_actuators = XBOXONE_FF_TRIGGER_LEFT | XBOXONE_FF_TRIGGER_RIGHT | XBOXONE_FF_WEAK | XBOXONE_FF_STRONG,
@@ -113,8 +119,8 @@ static uni_rumble_result_t xboxone_stop_rumble_now(struct uni_hid_device_s* d) {
 
     if (ins->version == XBOXONE_FIRMWARE_V5) {
         status = hids_host_send_write_report(d->hids_cid, XBOX_RUMBLE_REPORT_ID, HID_REPORT_TYPE_OUTPUT,
-                                             &ff.enable_actuators,  // skip the first type bytes,
-                                             sizeof(ff) - 2         // subtract the 2 bytes from total
+                                             &ff->enable_actuators,  // skip the first two bytes,
+                                             sizeof(*ff) - 2         // subtract the 2 bytes from total
         );
         if (status == ERROR_CODE_COMMAND_DISALLOWED) {
             logd("Xbox: Failed to turn off rumble, error=%#x, retrying...\n", status);
@@ -125,8 +131,9 @@ static uni_rumble_result_t xboxone_stop_rumble_now(struct uni_hid_device_s* d) {
             logi("Xbox: Failed to turn off rumble, error=%#x\n", status);
             return UNI_RUMBLE_ERR;
         }
+        ins->rumble_report_idx = next_idx;
     } else {
-        uni_hid_device_send_intr_report(d, (uint8_t*)&ff, sizeof(ff));
+        uni_hid_device_send_intr_report(d, (uint8_t*)ff, sizeof(*ff));
     }
     return UNI_RUMBLE_OK;
 }
@@ -140,6 +147,8 @@ static uni_rumble_result_t xboxone_start_rumble_now(struct uni_hid_device_s* d,
     uint8_t mask = 0;
 
     xboxone_instance_t* ins = get_xboxone_instance(d);
+    uint8_t next_idx = (ins->rumble_report_idx ^ 1) & 1;
+    struct xboxone_ff_report* ff = &ins->rumble_report[next_idx];
 
     mask |= (trigger_left != 0) ? XBOXONE_FF_TRIGGER_LEFT : 0;
     mask |= (trigger_right != 0) ? XBOXONE_FF_TRIGGER_RIGHT : 0;
@@ -151,7 +160,7 @@ static uni_rumble_result_t xboxone_start_rumble_now(struct uni_hid_device_s* d,
 
     // Magnitude is 0..100 so scale the 8-bit input here.
 
-    struct xboxone_ff_report ff = {
+    *ff = (struct xboxone_ff_report){
         .transaction_type = (HID_MESSAGE_TYPE_DATA << 4) | HID_REPORT_TYPE_OUTPUT,
         .report_id = XBOX_RUMBLE_REPORT_ID,
         .enable_actuators = mask,
@@ -167,8 +176,8 @@ static uni_rumble_result_t xboxone_start_rumble_now(struct uni_hid_device_s* d,
 
     if (ins->version == XBOXONE_FIRMWARE_V5) {
         status = hids_host_send_write_report(d->hids_cid, XBOX_RUMBLE_REPORT_ID, HID_REPORT_TYPE_OUTPUT,
-                                             &ff.enable_actuators,  // skip the first two bytes,
-                                             sizeof(ff) - 2         // subtract the two bytes from total
+                                             &ff->enable_actuators,  // skip the first two bytes,
+                                             sizeof(*ff) - 2         // subtract the 2 bytes from total
         );
         if (status == ERROR_CODE_COMMAND_DISALLOWED) {
             logd("Xbox: Failed to send rumble report, error=%#x, retrying...\n", status);
@@ -179,8 +188,9 @@ static uni_rumble_result_t xboxone_start_rumble_now(struct uni_hid_device_s* d,
             logi("Xbox: Failed to send rumble report, error=%#x\n", status);
             return UNI_RUMBLE_ERR;
         }
+        ins->rumble_report_idx = next_idx;
     } else {
-        uni_hid_device_send_intr_report(d, (uint8_t*)&ff, sizeof(ff));
+        uni_hid_device_send_intr_report(d, (uint8_t*)ff, sizeof(*ff));
     }
 
     return UNI_RUMBLE_OK;

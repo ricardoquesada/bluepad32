@@ -85,10 +85,12 @@ void uni_logv(const char* fmt, va_list args) {
 }
 
 // --- Dummy HCI Transport & Mock Platform Implementation for Synthetic Tests ---
+static void (*g_synthetic_transport_packet_handler)(uint8_t packet_type, uint8_t* packet, uint16_t size) = NULL;
+
 static void dummy_transport_register_packet_handler(void (*handler)(uint8_t packet_type,
                                                                     uint8_t* packet,
                                                                     uint16_t size)) {
-    (void)handler;
+    g_synthetic_transport_packet_handler = handler;
 }
 
 static const hci_transport_t g_dummy_transport = {
@@ -1731,6 +1733,7 @@ static int g_mock_hids_write_calls = 0;
 static uint8_t g_mock_hids_last_report_id = 0;
 static uint8_t g_mock_hids_last_report[64];
 static uint8_t g_mock_hids_last_report_len = 0;
+static const uint8_t* g_mock_hids_last_report_ptr = NULL;
 
 void hids_host_init(uint8_t* hid_descriptor_storage, uint16_t hid_descriptor_storage_len) {
     ARG_UNUSED(hid_descriptor_storage);
@@ -1777,6 +1780,7 @@ uint8_t hids_host_send_write_report(uint16_t hids_cid,
     g_mock_hids_write_calls++;
     g_mock_hids_last_report_id = report_id;
     g_mock_hids_last_report_len = report_len;
+    g_mock_hids_last_report_ptr = report;
     if (report != NULL && report_len <= sizeof(g_mock_hids_last_report)) {
         memcpy(g_mock_hids_last_report, report, report_len);
     }
@@ -3924,6 +3928,139 @@ TEST(parser_switch_request_sleep) {
     d.conn.interrupt_cid = 0;
 }
 
+static bool is_ptr_inside_parser_data(const uni_hid_device_t* d, const uint8_t* ptr, size_t len) {
+    const uint8_t* start = &d->parser_data[0];
+    const uint8_t* end = start + HID_DEVICE_MAX_PARSER_DATA;
+    return ptr != NULL && ptr >= start && (ptr + len) <= end;
+}
+
+/**
+ * @brief Regression test verifying all 4 BLE HID parsers (6 call sites) pass persistent
+ * `d->parser_data`-backed buffers to `hids_host_send_write_report()` instead of stack buffers,
+ * and do not clobber an in-flight buffer when a subsequent write returns `ERROR_CODE_COMMAND_DISALLOWED`.
+ */
+TEST(ble_parsers_hids_write_report_uses_parser_data_buffer) {
+    // 1. SInput (on_pump)
+    uni_hid_device_t d_sinput;
+    setup_synthetic_device(&d_sinput, 0x2e8a, 0x10c6);
+    d_sinput.conn.protocol = UNI_BT_CONN_PROTOCOL_BLE;
+    d_sinput.hids_cid = 1;
+    g_mock_hids_write_status = ERROR_CODE_SUCCESS;
+    g_mock_hids_last_report_ptr = NULL;
+    sinput_feed_features(&d_sinput, UNI_SINPUT_CAPS0_RUMBLE, 0, 0);
+    sinput_pump(&d_sinput);
+    const uint8_t* sinput_ptr1 = g_mock_hids_last_report_ptr;
+    EXPECT_TRUE(is_ptr_inside_parser_data(&d_sinput, sinput_ptr1, 47));
+    EXPECT_EQ(0x02, sinput_ptr1[0]);
+
+    // Retry while first payload is still in flight must write to the alternate slot without clobbering sinput_ptr1.
+    g_mock_hids_write_status = ERROR_CODE_COMMAND_DISALLOWED;
+    d_sinput.report_parser.play_dual_rumble(&d_sinput, 0, 100, 40, 200);
+    sinput_pump(&d_sinput);
+    const uint8_t* sinput_ptr2 = g_mock_hids_last_report_ptr;
+    EXPECT_TRUE(is_ptr_inside_parser_data(&d_sinput, sinput_ptr2, 47));
+    EXPECT_NE(sinput_ptr1, sinput_ptr2);
+    EXPECT_EQ(0x02, sinput_ptr1[0]);
+    EXPECT_EQ(0x01, sinput_ptr2[0]);
+    d_sinput.report_parser.deinit(&d_sinput);
+
+    // 2. Xbox One v5 BLE (xboxone_start_rumble_now & xboxone_stop_rumble_now)
+    uni_hid_device_t d_xb;
+    setup_synthetic_device(&d_xb, 0x045e, 0x0b13);
+    d_xb.conn.protocol = UNI_BT_CONN_PROTOCOL_BLE;
+    d_xb.hids_cid = 2;
+    hid_globals_t globals = {.logical_minimum = 0, .logical_maximum = 1, .report_size = 1, .report_count = 1};
+    d_xb.report_parser.init_report(&d_xb);
+    d_xb.report_parser.parse_usage(&d_xb, &globals, 0x0009, 0x000f, 1);
+    d_xb.report_parser.parse_usage(&d_xb, &globals, 0x000c, 0x00b2, 1);
+
+    g_mock_hids_write_status = ERROR_CODE_SUCCESS;
+    g_mock_hids_last_report_ptr = NULL;
+    xboxone_play_quad_rumble(&d_xb, 0, 200, 0, 0, 128, 255);
+    const uint8_t* xb_start_ptr = g_mock_hids_last_report_ptr;
+    EXPECT_TRUE(is_ptr_inside_parser_data(&d_xb, xb_start_ptr, 8));
+    EXPECT_EQ(100, xb_start_ptr[3]);  // magnitude_strong scaled to 100
+
+    // Stop while previous write is busy must use the other slot and leave xb_start_ptr intact.
+    g_mock_hids_write_status = ERROR_CODE_COMMAND_DISALLOWED;
+    d_xb.rumble.timer_duration.process(&d_xb.rumble.timer_duration);
+    const uint8_t* xb_stop_ptr = g_mock_hids_last_report_ptr;
+    EXPECT_TRUE(is_ptr_inside_parser_data(&d_xb, xb_stop_ptr, 8));
+    EXPECT_NE(xb_start_ptr, xb_stop_ptr);
+    EXPECT_EQ(100, xb_start_ptr[3]);
+    EXPECT_EQ(0, xb_stop_ptr[3]);
+
+    g_mock_hids_write_status = ERROR_CODE_SUCCESS;
+    d_xb.rumble.timer_duration.process(&d_xb.rumble.timer_duration);
+    EXPECT_TRUE(is_ptr_inside_parser_data(&d_xb, g_mock_hids_last_report_ptr, 8));
+
+    // 3. Stadia BLE (stadia_start_rumble_now & stadia_stop_rumble_now)
+    uni_hid_device_t d_stadia;
+    setup_synthetic_device(&d_stadia, 0x18d1, 0x9400);
+    d_stadia.conn.protocol = UNI_BT_CONN_PROTOCOL_BLE;
+    d_stadia.hids_cid = 3;
+
+    g_mock_hids_write_status = ERROR_CODE_SUCCESS;
+    g_mock_hids_last_report_ptr = NULL;
+    d_stadia.report_parser.play_dual_rumble(&d_stadia, 0, 200, 0x40, 0x80);
+    const uint8_t* stadia_start_ptr = g_mock_hids_last_report_ptr;
+    EXPECT_TRUE(is_ptr_inside_parser_data(&d_stadia, stadia_start_ptr, 4));
+    EXPECT_EQ(0x80, stadia_start_ptr[1]);
+
+    g_mock_hids_write_status = ERROR_CODE_COMMAND_DISALLOWED;
+    d_stadia.rumble.timer_duration.process(&d_stadia.rumble.timer_duration);
+    const uint8_t* stadia_stop_ptr = g_mock_hids_last_report_ptr;
+    EXPECT_TRUE(is_ptr_inside_parser_data(&d_stadia, stadia_stop_ptr, 4));
+    EXPECT_NE(stadia_start_ptr, stadia_stop_ptr);
+    EXPECT_EQ(0x80, stadia_start_ptr[1]);
+    EXPECT_EQ(0x00, stadia_stop_ptr[1]);
+
+    g_mock_hids_write_status = ERROR_CODE_SUCCESS;
+    d_stadia.rumble.timer_duration.process(&d_stadia.rumble.timer_duration);
+    EXPECT_TRUE(is_ptr_inside_parser_data(&d_stadia, g_mock_hids_last_report_ptr, 4));
+
+    // 4. BLE Keyboard (uni_hid_parser_keyboard_set_leds)
+    ASSERT_NE(NULL, g_synthetic_transport_packet_handler);
+    uint8_t le_conn_evt[21];
+    memset(le_conn_evt, 0, sizeof(le_conn_evt));
+    le_conn_evt[0] = HCI_EVENT_LE_META;
+    le_conn_evt[1] = 19;
+    le_conn_evt[2] = HCI_SUBEVENT_LE_CONNECTION_COMPLETE;
+    le_conn_evt[3] = ERROR_CODE_SUCCESS;
+    little_endian_store_16(le_conn_evt, 4, 0x0045);
+    le_conn_evt[6] = HCI_ROLE_MASTER;
+    le_conn_evt[7] = BD_ADDR_TYPE_LE_PUBLIC;
+    little_endian_store_16(le_conn_evt, 14, 0x0018);
+    little_endian_store_16(le_conn_evt, 18, 0x0048);
+    g_synthetic_transport_packet_handler(HCI_EVENT_PACKET, le_conn_evt, sizeof(le_conn_evt));
+    ASSERT_EQ(GAP_CONNECTION_LE, gap_get_connection_type(0x0045));
+
+    uni_hid_device_t d_kb;
+    setup_synthetic_device_with_cod(&d_kb, 0x1234, 0x5678, UNI_BT_COD_MAJOR_PERIPHERAL | UNI_BT_COD_MINOR_KEYBOARD);
+    d_kb.conn.handle = 0x0045;
+    d_kb.hids_cid = 4;
+    uni_hid_parser_keyboard_setup(&d_kb);
+
+    g_mock_hids_write_status = ERROR_CODE_SUCCESS;
+    g_mock_hids_last_report_ptr = NULL;
+    uni_hid_parser_keyboard_set_leds(&d_kb, 0x05);
+    const uint8_t* kb_ptr1 = g_mock_hids_last_report_ptr;
+    EXPECT_TRUE(is_ptr_inside_parser_data(&d_kb, kb_ptr1, 1));
+    EXPECT_EQ(0x05, *kb_ptr1);
+
+    g_mock_hids_write_status = ERROR_CODE_COMMAND_DISALLOWED;
+    uni_hid_parser_keyboard_set_leds(&d_kb, 0x02);
+    const uint8_t* kb_ptr2 = g_mock_hids_last_report_ptr;
+    EXPECT_TRUE(is_ptr_inside_parser_data(&d_kb, kb_ptr2, 1));
+    EXPECT_NE(kb_ptr1, kb_ptr2);
+    EXPECT_EQ(0x05, *kb_ptr1);
+    EXPECT_EQ(0x02, *kb_ptr2);
+
+    uint8_t disc_evt[6] = {HCI_EVENT_DISCONNECTION_COMPLETE, 4, 0x00, 0x45, 0x00, 0x13};
+    g_synthetic_transport_packet_handler(HCI_EVENT_PACKET, disc_evt, sizeof(disc_evt));
+    g_mock_hids_write_status = ERROR_CODE_SUCCESS;
+}
+
 int main(int argc, char** argv) {
     ARG_UNUSED(argc);
     ARG_UNUSED(argv);
@@ -3976,6 +4113,7 @@ int main(int argc, char** argv) {
     RUN_TEST(parser_steam_2015_ble_imu_si_units_and_truncation_guards);
     RUN_TEST(parser_steam_triton_reports_sticks_triggers_imu_and_extra_info);
     RUN_TEST(parser_switch_request_sleep);
+    RUN_TEST(ble_parsers_hids_write_report_uses_parser_data_buffer);
 
     return test_summary();
 }
