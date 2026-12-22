@@ -7,14 +7,14 @@
 #include "platform/uni_platform_unijoysticle.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
-#include <sys/cdefs.h>
+#include <stdint.h>
+#include <string.h>
 
 #include <argtable3/argtable3.h>
 #include <driver/gpio.h>
-#include <esp_chip_info.h>
 #include <esp_console.h>
-#include <esp_flash.h>
 #include <esp_idf_version.h>
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
@@ -196,11 +196,14 @@ static const struct uni_platform_unijoysticle_gpio_config* g_gpio_config;
 static EventGroupHandle_t g_pushbutton_group;
 static EventGroupHandle_t g_autofire_group;
 
-struct push_button_state g_push_buttons_state[UNI_PLATFORM_UNIJOYSTICLE_PUSH_BUTTON_MAX] = {0};
+static struct push_button_state g_push_buttons_state[UNI_PLATFORM_UNIJOYSTICLE_PUSH_BUTTON_MAX] = {0};
 
 // Autofire
-static bool g_autofire_a_enabled;
-static bool g_autofire_b_enabled;
+static atomic_bool g_autofire_a_enabled;
+static atomic_bool g_autofire_b_enabled;
+
+// Mouse button cache per quadrature port (reset on port swap and disconnect).
+static uint16_t s_mouse_prev_buttons[UNI_MOUSE_QUADRATURE_PORT_MAX] = {0};
 
 // Button "mode". Used in A500/C64/800XL
 static int s_bluetooth_led_on;  // Used as a cache
@@ -228,7 +231,10 @@ static struct {
     struct arg_end* end;
 } mouse_emulation_args;
 
-static btstack_context_callback_registration_t cmd_callback_registration;
+#define UNIJOYSTICLE_CMD_QUEUE_LEN 16
+static QueueHandle_t s_cmd_queue;
+static atomic_bool s_cmd_drain_scheduled;
+static btstack_context_callback_registration_t s_cmd_callback_registration;
 
 //
 // Helpers
@@ -267,12 +273,12 @@ static int get_uni_serial_number_from_nvs(void) {
 }
 
 static void set_autofire_cps_to_nvs(int cps) {
-    if (cps <= 0) {
-        loge("Invalid autofire cps: %d, must be > 0\n", cps);
+    if (cps < 1 || cps > 255) {
+        loge("Invalid autofire cps: %d, must be between 1 and 255\n", cps);
         return;
     }
     uni_property_value_t value;
-    value.u8 = cps;
+    value.u8 = (uint8_t)cps;
 
     uni_property_set(UNI_PROPERTY_IDX_UNI_AUTOFIRE_CPS, value);
     logi("Done\n");
@@ -496,7 +502,10 @@ static void task_blink_bt_led(void* arg) {
 }
 
 static void blink_bt_led(int times) {
-    xTaskCreate(task_blink_bt_led, "bp.uni.blink", 2048, (void*)times, TASK_BLINK_LED_PRIO, NULL);
+    if (xTaskCreate(task_blink_bt_led, "bp.uni.blink", 2048, (void*)(intptr_t)times, TASK_BLINK_LED_PRIO, NULL) !=
+        pdPASS) {
+        loge("unijoysticle: failed to create blink_bt_led task\n");
+    }
 }
 
 static void maybe_enable_bluetooth(bool enabled) {
@@ -587,8 +596,6 @@ static void process_mouse(uni_hid_device_t* d,
     if (!(g_variant->flags & UNI_PLATFORM_UNIJOYSTICLE_VARIANT_FLAG_QUADRATURE_MOUSE))
         return;
 
-    static uint16_t prev_buttons[UNI_MOUSE_QUADRATURE_PORT_MAX] = {0};
-
     if (mouse_emulation_cached == UNI_PLATFORM_UNIJOYSTICLE_MOUSE_EMULATION_ATARIST) {
         if (delta_x < -ATARIST_MOUSE_DELTA_MAX)
             delta_x = -ATARIST_MOUSE_DELTA_MAX;
@@ -606,8 +613,8 @@ static void process_mouse(uni_hid_device_t* d,
 
     uni_mouse_quadrature_update(port_idx, delta_x, delta_y);
 
-    if (buttons != prev_buttons[port_idx]) {
-        prev_buttons[port_idx] = buttons;
+    if (buttons != s_mouse_prev_buttons[port_idx]) {
+        s_mouse_prev_buttons[port_idx] = buttons;
         int fire, button2, button3;
         if (seat == GAMEPAD_SEAT_A) {
             fire = g_gpio_config->port_a[UNI_PLATFORM_UNIJOYSTICLE_JOY_FIRE];
@@ -618,12 +625,9 @@ static void process_mouse(uni_hid_device_t* d,
             button2 = g_gpio_config->port_b[UNI_PLATFORM_UNIJOYSTICLE_JOY_BUTTON2];
             button3 = g_gpio_config->port_b[UNI_PLATFORM_UNIJOYSTICLE_JOY_BUTTON3];
         }
-        if (fire != -1)
-            gpio_set_level(fire, (buttons & BUTTON_A) != 0);
-        if (button2 != -1)
-            gpio_set_level(button2, (buttons & BUTTON_B) != 0);
-        if (button3 != -1)
-            gpio_set_level(button3, (buttons & BUTTON_X) != 0);
+        uni_gpio_set_level((gpio_num_t)fire, (buttons & BUTTON_A) != 0);
+        uni_gpio_set_level((gpio_num_t)button2, (buttons & BUTTON_B) != 0);
+        uni_gpio_set_level((gpio_num_t)button3, (buttons & BUTTON_X) != 0);
     }
 }
 
@@ -631,15 +635,15 @@ static void process_joystick(uni_hid_device_t* d, uni_gamepad_seat_t seat, const
     ARG_UNUSED(d);
     if (seat == GAMEPAD_SEAT_A) {
         joy_update_port(joy, g_gpio_config->port_a);
-        g_autofire_a_enabled = joy->auto_fire;
+        atomic_store(&g_autofire_a_enabled, joy->auto_fire);
     } else if (seat == GAMEPAD_SEAT_B) {
         joy_update_port(joy, g_gpio_config->port_b);
-        g_autofire_b_enabled = joy->auto_fire;
+        atomic_store(&g_autofire_b_enabled, joy->auto_fire);
     } else {
         loge("unijoysticle: process_joystick: invalid gamepad seat: %d\n", seat);
     }
 
-    if (g_autofire_a_enabled || g_autofire_b_enabled) {
+    if (g_autofire_group != NULL && (atomic_load(&g_autofire_a_enabled) || atomic_load(&g_autofire_b_enabled))) {
         xEventGroupSetBits(g_autofire_group, BIT(EVENT_AUTOFIRE_TRIGGER));
     }
 }
@@ -656,18 +660,12 @@ static void process_balance_board(uni_hid_device_t* d, uni_balance_board_t* bb) 
 }
 
 static void get_gamepad_mode(uni_hid_device_t* d) {
-    // Change emulation mode
-    int num_devices = 0;
-
     if (d == NULL) {
         for (int j = 0; j < CONFIG_BLUEPAD32_MAX_DEVICES; j++) {
             uni_hid_device_t* tmp_d = uni_hid_device_get_instance_for_idx(j);
-            if (uni_bt_conn_is_connected(&tmp_d->conn)) {
-                num_devices++;
-                if (!uni_hid_device_is_mouse(tmp_d)) {
-                    d = tmp_d;
-                    break;
-                }
+            if (uni_bt_conn_is_connected(&tmp_d->conn) && !uni_hid_device_is_mouse(tmp_d)) {
+                d = tmp_d;
+                break;
             }
         }
     }
@@ -725,6 +723,16 @@ static void set_gamepad_mode(uni_hid_device_t* d, uni_platform_unijoysticle_game
 
     if (ins->gamepad_mode == UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_NONE) {
         logi("unijoysticle: Unexpected gamepad mode: %d\n", ins->gamepad_mode);
+        return;
+    }
+
+    if ((g_variant->supported_modes & mode) == 0) {
+        loge("unijoysticle: gamepad mode %d not supported on Unijoysticle%s\n", mode, g_variant->name);
+        return;
+    }
+
+    if (mode == UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_MOUSE && uni_hid_device_is_keyboard(d)) {
+        loge("unijoysticle: mouse mode not supported for keyboards\n");
         return;
     }
 
@@ -805,7 +813,8 @@ static void set_next_gamepad_mode(uni_hid_device_t* d) {
     // Normal -> Mouse -> Twin Stick -> Normal...
     switch (ins->gamepad_mode) {
         case UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_NORMAL:
-            if (g_variant->supported_modes & UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_MOUSE)
+            if (!uni_hid_device_is_keyboard(d) &&
+                (g_variant->supported_modes & UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_MOUSE))
                 set_gamepad_mode(d, UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_MOUSE);
             else if (g_variant->supported_modes & UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_TWINSTICK)
                 set_gamepad_mode(d, UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_TWINSTICK);
@@ -836,11 +845,14 @@ static void swap_ports(void) {
         if (uni_bt_conn_is_connected(&d->conn)) {
             ins = uni_platform_unijoysticle_get_instance(d);
 
+            if (ins->seat == GAMEPAD_SEAT_NONE) {
+                continue;
+            }
+
             if (ins->gamepad_mode == UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_TWINSTICK) {
                 // Swap is done in the "Twin Stick" mode driver.
                 ins->swap_ports_in_twinstick = !ins->swap_ports_in_twinstick;
-                blink_bt_led(1);
-                return;
+                break;
             }
 
             prev_seat = ins->seat;
@@ -850,11 +862,12 @@ static void swap_ports(void) {
         }
     }
 
-    // Clear joystick after switch to avoid having a line "On".
+    // Clear joystick outputs and mouse button cache after switch to avoid having a line stuck "On".
     uni_joystick_t joy;
     memset(&joy, 0, sizeof(joy));
-    process_joystick(d, GAMEPAD_SEAT_A, &joy);
-    process_joystick(d, GAMEPAD_SEAT_B, &joy);
+    process_joystick(NULL, GAMEPAD_SEAT_A, &joy);
+    process_joystick(NULL, GAMEPAD_SEAT_B, &joy);
+    memset(s_mouse_prev_buttons, 0, sizeof(s_mouse_prev_buttons));
 
     maybe_enable_mouse_timers();
 
@@ -946,7 +959,7 @@ static bool test_keyboard_key_pressed(uni_hid_device_t* d, uni_keyboard_t* kb, u
     // Next time will occur when the button is released and pressed again.
     for (int i = 0; i < UNI_KEYBOARD_PRESSED_KEYS_MAX; i++) {
         // Assume not found if value is between 0 and 3, which are all errors.
-        if (kb->pressed_keys[i] < HID_USAGE_KB_ERROR_UNDEFINED)
+        if (kb->pressed_keys[i] <= HID_USAGE_KB_ERROR_UNDEFINED)
             break;
         if (kb->pressed_keys[i] == usage_key) {
             found = true;
@@ -1016,7 +1029,7 @@ static void process_gamepad(uni_hid_device_t* d, uni_gamepad_t* gp) {
                 process_joystick(d, GAMEPAD_SEAT_B, &joy_ext);
             }
             break;
-        case UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_MOUSE:
+        case UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_MOUSE: {
             // Allow to control the mouse with both axis. Use case:
             // - Right axis: easier to control with the right thumb (for right handed people)
             // - Left axis: easier to drag a window (move + button pressed)
@@ -1028,6 +1041,7 @@ static void process_gamepad(uni_hid_device_t* d, uni_gamepad_t* gp) {
             process_mouse(d, ins->seat, (gp->axis_x + gp->axis_rx) / delta_ratio,
                           (gp->axis_y + gp->axis_ry) / delta_ratio, gp->buttons);
             break;
+        }
         default:
             loge("unijoysticle: Unsupported emulation mode: %d\n", ins->gamepad_mode);
             break;
@@ -1125,11 +1139,20 @@ _Noreturn static void pushbutton_event_task(void* arg) {
     }
 }
 
-_Noreturn static void auto_fire_task(void* arg) {
-    // timeout of 100s
-    const TickType_t timeout = pdMS_TO_TICKS(100000);
+static TickType_t calc_autofire_delay_ticks(void) {
     int ms = 1000 / get_autofire_cps_from_nvs() / 2;
     TickType_t delay_ticks = pdMS_TO_TICKS(ms);
+    if (delay_ticks < 1) {
+        delay_ticks = 1;
+    }
+    return delay_ticks;
+}
+
+_Noreturn static void auto_fire_task(void* arg) {
+    ARG_UNUSED(arg);
+    // timeout of 100s
+    const TickType_t timeout = pdMS_TO_TICKS(100000);
+    TickType_t delay_ticks = calc_autofire_delay_ticks();
     while (1) {
         EventBits_t bits = xEventGroupWaitBits(
             g_autofire_group, BIT(EVENT_AUTOFIRE_TRIGGER) | BIT(EVENT_AUTOFIRE_CONFIG), pdTRUE, pdFALSE, timeout);
@@ -1139,22 +1162,24 @@ _Noreturn static void auto_fire_task(void* arg) {
             continue;
 
         if (bits & BIT(EVENT_AUTOFIRE_CONFIG)) {
-            ms = 1000 / get_autofire_cps_from_nvs() / 2;
-            delay_ticks = pdMS_TO_TICKS(ms);
+            delay_ticks = calc_autofire_delay_ticks();
         }
 
         if (bits & BIT(EVENT_AUTOFIRE_TRIGGER)) {
-            while (g_autofire_a_enabled || g_autofire_b_enabled) {
-                if (g_autofire_a_enabled)
+            while (atomic_load(&g_autofire_a_enabled) || atomic_load(&g_autofire_b_enabled)) {
+                bool drove_a = atomic_load(&g_autofire_a_enabled);
+                bool drove_b = atomic_load(&g_autofire_b_enabled);
+
+                if (drove_a)
                     uni_gpio_set_level(g_gpio_config->port_a[UNI_PLATFORM_UNIJOYSTICLE_JOY_FIRE], 1);
-                if (g_autofire_b_enabled)
+                if (drove_b)
                     uni_gpio_set_level(g_gpio_config->port_b[UNI_PLATFORM_UNIJOYSTICLE_JOY_FIRE], 1);
 
                 vTaskDelay(delay_ticks);
 
-                if (g_autofire_a_enabled)
+                if (drove_a)
                     uni_gpio_set_level(g_gpio_config->port_a[UNI_PLATFORM_UNIJOYSTICLE_JOY_FIRE], 0);
-                if (g_autofire_b_enabled)
+                if (drove_b)
                     uni_gpio_set_level(g_gpio_config->port_b[UNI_PLATFORM_UNIJOYSTICLE_JOY_FIRE], 0);
 
                 vTaskDelay(delay_ticks);
@@ -1164,16 +1189,13 @@ _Noreturn static void auto_fire_task(void* arg) {
 }
 
 static void gpio_isr_handler_button(void* arg) {
-    int button_idx = (int)arg;
+    int button_idx = (int)(uintptr_t)arg;
 
     // Stored in ROM
     const struct uni_platform_unijoysticle_push_button* pb = &g_gpio_config->push_buttons[button_idx];
-    // Stored in RAM
-    struct push_button_state* st = &g_push_buttons_state[button_idx];
 
-    // Button released?
+    // Button released? Do not touch last_time_pressed_us in ISR context (owned by handle_event_button).
     if (gpio_get_level(pb->gpio)) {
-        st->last_time_pressed_us = esp_timer_get_time();
         return;
     }
 
@@ -1185,10 +1207,6 @@ static void gpio_isr_handler_button(void* arg) {
 }
 
 static void version(void) {
-    esp_chip_info_t info;
-    uint32_t flash_size;
-    esp_chip_info(&info);
-
     const esp_app_desc_t* app_desc = esp_app_get_description();
 
     logi("Unijoysticle info:\n");
@@ -1202,11 +1220,6 @@ static void version(void) {
 
     if (g_variant->print_version)
         g_variant->print_version();
-
-    if (esp_flash_get_size(NULL, &flash_size) != ESP_OK) {
-        loge("Flash size failed\n");
-        flash_size = 0;
-    }
 
     logi("\nFirmware info:\n");
     logi("\tBluepad32 Version: v%s (%s)\n", UNI_VERSION_STRING, app_desc->version);
@@ -1275,7 +1288,7 @@ static int cmd_gamepad_mode(int argc, char** argv) {
     } else if (strcmp(gamepad_mode_args.value->sval[0], "mouse") == 0) {
         mode = UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_GAMEPAD_MODE_MOUSE;
     } else {
-        loge("Invalid mouse emulation: %s\n", gamepad_mode_args.value->sval[0]);
+        loge("Invalid gamepad mode: %s\n", gamepad_mode_args.value->sval[0]);
         loge("Valid values: 'normal', 'twinstick', or 'mouse'\n");
         return 1;
     }
@@ -1313,16 +1326,74 @@ static int cmd_autofire_cps(int argc, char** argv) {
         return 0;
     }
     cps = autofire_cps_args.value->ival[0];
-    if (cps <= 0) {
-        loge("Invalid autofire cps: %d, must be > 0\n", cps);
+    if (cps < 1 || cps > 255) {
+        loge("Invalid autofire cps: %d, must be between 1 and 255\n", cps);
         return 1;
     }
     set_autofire_cps_to_nvs(cps);
 
     logi("New autofire cps: %d\n", cps);
 
-    xEventGroupSetBits(g_autofire_group, BIT(EVENT_AUTOFIRE_CONFIG));
+    if (g_autofire_group != NULL) {
+        xEventGroupSetBits(g_autofire_group, BIT(EVENT_AUTOFIRE_CONFIG));
+    }
     return 0;
+}
+
+static void execute_cmd(uni_platform_unijoysticle_cmd_t cmd) {
+    switch (cmd) {
+        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SWAP_PORTS:
+            swap_ports();
+            break;
+        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_GAMEPAD_MODE_TWINSTICK:
+            set_gamepad_mode(NULL, UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_TWINSTICK);
+            break;
+        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_GAMEPAD_MODE_MOUSE:
+            set_gamepad_mode(NULL, UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_MOUSE);
+            break;
+        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_GAMEPAD_MODE_NORMAL:
+            set_gamepad_mode(NULL, UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_NORMAL);
+            break;
+        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_GAMEPAD_MODE_NEXT:
+            set_next_gamepad_mode(NULL);
+            break;
+        case UNI_PLATFORM_UNIJOYSTICLE_CMD_GET_GAMEPAD_MODE:
+            get_gamepad_mode(NULL);
+            break;
+        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_C64_POT_MODE_3BUTTONS:
+            uni_platform_unijoysticle_c64_set_pot_mode(UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_3BUTTONS);
+            break;
+        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_C64_POT_MODE_5BUTTONS:
+            uni_platform_unijoysticle_c64_set_pot_mode(UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_5BUTTONS);
+            break;
+        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_C64_POT_MODE_RUMBLE:
+            uni_platform_unijoysticle_c64_set_pot_mode(UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_RUMBLE);
+            break;
+        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_C64_POT_MODE_PADDLE:
+            uni_platform_unijoysticle_c64_set_pot_mode(UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_PADDLE);
+            break;
+        default:
+            loge("Unijoysticle: invalid command: %d\n", cmd);
+            break;
+    }
+}
+
+static void cmd_drain_callback(void* context) {
+    ARG_UNUSED(context);
+    while (true) {
+        uni_platform_unijoysticle_cmd_t cmd;
+        while (xQueueReceive(s_cmd_queue, &cmd, 0) == pdTRUE) {
+            execute_cmd(cmd);
+        }
+
+        atomic_store(&s_cmd_drain_scheduled, false);
+        if (uxQueueMessagesWaiting(s_cmd_queue) == 0) {
+            break;
+        }
+        if (atomic_exchange(&s_cmd_drain_scheduled, true)) {
+            break;
+        }
+    }
 }
 
 //
@@ -1393,32 +1464,50 @@ static void unijoysticle_init(int argc, const char** argv) {
     // Turn off Bluetooth LED
     uni_gpio_set_level(g_gpio_config->leds[UNI_PLATFORM_UNIJOYSTICLE_LED_BT], 0);
 
+    // Command queue marshaling console and push-button commands to the BTstack thread.
+    s_cmd_queue = xQueueCreate(UNIJOYSTICLE_CMD_QUEUE_LEN, sizeof(uni_platform_unijoysticle_cmd_t));
+    if (s_cmd_queue == NULL) {
+        loge("unijoysticle: failed to create command queue\n");
+    }
+    atomic_store(&s_cmd_drain_scheduled, false);
+    s_cmd_callback_registration.callback = &cmd_drain_callback;
+    s_cmd_callback_registration.context = NULL;
+
     // Tasks should be created before the ISR, just in case an interrupt
     // gets called before the Task-that-handles-the-ISR gets triggered.
 
     // Split "events" from "auto_fire", since auto-fire is an ongoing event.
     g_pushbutton_group = xEventGroupCreate();
-    xTaskCreate(pushbutton_event_task, "bp.uni.button", 4096, NULL, TASK_PUSH_BUTTON_PRIO, NULL);
+    if (g_pushbutton_group == NULL ||
+        xTaskCreate(pushbutton_event_task, "bp.uni.button", 4096, NULL, TASK_PUSH_BUTTON_PRIO, NULL) != pdPASS) {
+        loge("unijoysticle: failed to initialize pushbutton task\n");
+    }
 
     g_autofire_group = xEventGroupCreate();
-    xTaskCreate(auto_fire_task, "bp.uni.autofire", 4096, NULL, TASK_AUTOFIRE_PRIO, NULL);
+    if (g_autofire_group == NULL ||
+        xTaskCreate(auto_fire_task, "bp.uni.autofire", 4096, NULL, TASK_AUTOFIRE_PRIO, NULL) != pdPASS) {
+        loge("unijoysticle: failed to initialize autofire task\n");
+    }
 
     // Push Buttons
     ESP_ERROR_CHECK(gpio_install_isr_service(0));
-    for (int i = 0; i < UNI_PLATFORM_UNIJOYSTICLE_PUSH_BUTTON_MAX; i++) {
-        if (g_gpio_config->push_buttons[i].gpio == -1 || g_gpio_config->push_buttons[i].callback == NULL)
-            continue;
+    if (g_pushbutton_group != NULL) {
+        for (int i = 0; i < UNI_PLATFORM_UNIJOYSTICLE_PUSH_BUTTON_MAX; i++) {
+            if (g_gpio_config->push_buttons[i].gpio == -1 || g_gpio_config->push_buttons[i].callback == NULL)
+                continue;
 
-        io_conf.intr_type = GPIO_INTR_ANYEDGE;
-        io_conf.mode = GPIO_MODE_INPUT;
-        io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
-        // GPIOs 34~39 don't have internal Pull-up resistors.
-        bool pullup_capable = g_gpio_config->push_buttons[i].gpio < GPIO_PULLUP_CAPABLE_MAX;
-        io_conf.pull_up_en = pullup_capable ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
-        io_conf.pin_bit_mask = BIT64(g_gpio_config->push_buttons[i].gpio);
-        ESP_ERROR_CHECK(gpio_config(&io_conf));
-        // "i" must match EVENT_BUTTON_0, value, etc.
-        ESP_ERROR_CHECK(gpio_isr_handler_add(g_gpio_config->push_buttons[i].gpio, gpio_isr_handler_button, (void*)i));
+            io_conf.intr_type = GPIO_INTR_ANYEDGE;
+            io_conf.mode = GPIO_MODE_INPUT;
+            io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+            // GPIOs 34~39 don't have internal Pull-up resistors.
+            bool pullup_capable = g_gpio_config->push_buttons[i].gpio < GPIO_PULLUP_CAPABLE_MAX;
+            io_conf.pull_up_en = pullup_capable ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
+            io_conf.pin_bit_mask = BIT64(g_gpio_config->push_buttons[i].gpio);
+            ESP_ERROR_CHECK(gpio_config(&io_conf));
+            // "i" must match EVENT_BUTTON_0, value, etc.
+            ESP_ERROR_CHECK(gpio_isr_handler_add(g_gpio_config->push_buttons[i].gpio, gpio_isr_handler_button,
+                                                 (void*)(uintptr_t)i));
+        }
     }
 
     // Should be compiled only on debug mode
@@ -1475,11 +1564,26 @@ static void unijoysticle_on_device_disconnected(uni_hid_device_t* d) {
     uni_platform_unijoysticle_instance_t* ins = uni_platform_unijoysticle_get_instance(d);
 
     if (ins->seat != GAMEPAD_SEAT_NONE) {
-        // Turn off the LEDs
-        if (ins->seat == GAMEPAD_SEAT_A || ins->gamepad_mode == UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_TWINSTICK)
+        uni_joystick_t joy;
+        memset(&joy, 0, sizeof(joy));
+
+        bool clear_a =
+            (ins->seat & GAMEPAD_SEAT_A) != 0 || ins->gamepad_mode == UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_TWINSTICK;
+        bool clear_b =
+            (ins->seat & GAMEPAD_SEAT_B) != 0 || ins->gamepad_mode == UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_TWINSTICK;
+
+        if (clear_a) {
+            atomic_store(&g_autofire_a_enabled, false);
+            joy_update_port(&joy, g_gpio_config->port_a);
             uni_gpio_set_level(g_gpio_config->leds[UNI_PLATFORM_UNIJOYSTICLE_LED_J1], 0);
-        if (ins->seat == GAMEPAD_SEAT_B || ins->gamepad_mode == UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_TWINSTICK)
+            s_mouse_prev_buttons[UNI_MOUSE_QUADRATURE_PORT_0] = 0;
+        }
+        if (clear_b) {
+            atomic_store(&g_autofire_b_enabled, false);
+            joy_update_port(&joy, g_gpio_config->port_b);
             uni_gpio_set_level(g_gpio_config->leds[UNI_PLATFORM_UNIJOYSTICLE_LED_J2], 0);
+            s_mouse_prev_buttons[UNI_MOUSE_QUADRATURE_PORT_1] = 0;
+        }
 
         ins->seat = GAMEPAD_SEAT_NONE;
         ins->gamepad_mode = UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_NORMAL;
@@ -1560,7 +1664,7 @@ static uni_error_t unijoysticle_on_device_ready(uni_hid_device_t* d) {
 
     set_gamepad_seat(d, wanted_seat);
 
-    if (count_physical_connected_devices() == 2) {
+    if (count_physical_connected_devices() >= 2) {
         maybe_enable_bluetooth(false);
     }
 
@@ -1595,6 +1699,9 @@ static void unijoysticle_on_controller_data(uni_hid_device_t* d, uni_controller_
 }
 
 static const uni_property_t* unijoysticle_get_property(uni_property_idx_t idx) {
+    if (idx < UNI_PROPERTY_IDX_LAST || idx >= UNI_PROPERTY_IDX_UNI_LAST) {
+        return NULL;
+    }
     return &properties[idx - UNI_PROPERTY_IDX_LAST];
 }
 
@@ -1719,49 +1826,18 @@ static void unijoysticle_register_cmds(void) {
 //
 // "Protected": Called from variants
 //
-static void cmd_callback(void* context) {
-    uni_platform_unijoysticle_cmd_t cmd = (uni_platform_unijoysticle_cmd_t)context;
-    switch (cmd) {
-        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SWAP_PORTS:
-            swap_ports();
-            break;
-        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_GAMEPAD_MODE_TWINSTICK:
-            set_gamepad_mode(NULL, UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_TWINSTICK);
-            break;
-        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_GAMEPAD_MODE_MOUSE:
-            set_gamepad_mode(NULL, UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_MOUSE);
-            break;
-        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_GAMEPAD_MODE_NORMAL:
-            set_gamepad_mode(NULL, UNI_PLATFORM_UNIJOYSTICLE_GAMEPAD_MODE_NORMAL);
-            break;
-        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_GAMEPAD_MODE_NEXT:
-            set_next_gamepad_mode(NULL);
-            break;
-        case UNI_PLATFORM_UNIJOYSTICLE_CMD_GET_GAMEPAD_MODE:
-            get_gamepad_mode(NULL);
-            break;
-        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_C64_POT_MODE_3BUTTONS:
-            uni_platform_unijoysticle_c64_set_pot_mode(UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_3BUTTONS);
-            break;
-        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_C64_POT_MODE_5BUTTONS:
-            uni_platform_unijoysticle_c64_set_pot_mode(UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_5BUTTONS);
-            break;
-        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_C64_POT_MODE_RUMBLE:
-            uni_platform_unijoysticle_c64_set_pot_mode(UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_RUMBLE);
-            break;
-        case UNI_PLATFORM_UNIJOYSTICLE_CMD_SET_C64_POT_MODE_PADDLE:
-            uni_platform_unijoysticle_c64_set_pot_mode(UNI_PLATFORM_UNIJOYSTICLE_C64_POT_MODE_PADDLE);
-            break;
-        default:
-            loge("Unijoysticle: invalid command: %d\n", cmd);
-            break;
-    }
-}
-
 void uni_platform_unijoysticle_run_cmd(uni_platform_unijoysticle_cmd_t cmd) {
-    cmd_callback_registration.callback = &cmd_callback;
-    cmd_callback_registration.context = (void*)cmd;
-    btstack_run_loop_execute_on_main_thread(&cmd_callback_registration);
+    if (s_cmd_queue == NULL) {
+        loge("Unijoysticle: command queue not initialized, dropping cmd=%d\n", cmd);
+        return;
+    }
+    if (xQueueSend(s_cmd_queue, &cmd, 0) != pdTRUE) {
+        loge("Unijoysticle: command queue full, dropping cmd=%d\n", cmd);
+        return;
+    }
+    if (!atomic_exchange(&s_cmd_drain_scheduled, true)) {
+        btstack_run_loop_execute_on_main_thread(&s_cmd_callback_registration);
+    }
 }
 
 void uni_platform_unijoysticle_on_push_button_mode_pressed(int button_idx) {
