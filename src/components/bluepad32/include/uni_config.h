@@ -27,7 +27,12 @@ extern "C" {
 // "idf.py menuconfig" -> "Component config" -> "Bluepad32"
 
 #ifndef CONFIG_BLUEPAD32_BLE_SERVICE_ENABLED
+#ifdef ESP_PLATFORM
+// On ESP-IDF, Kconfig omits CONFIG_BLUEPAD32_BLE_SERVICE_ENABLED from sdkconfig.h when set to =n.
+#define CONFIG_BLUEPAD32_BLE_SERVICE_ENABLED 0
+#else
 #define CONFIG_BLUEPAD32_BLE_SERVICE_ENABLED 1
+#endif
 #endif
 
 #ifndef CONFIG_BLUEPAD32_BLE_SERVICE_NAME

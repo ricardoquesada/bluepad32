@@ -263,11 +263,11 @@ void uni_joy_to_single_joy_from_balance_board(const uni_balance_board_t* bb,
     const int move_threshold = uni_balance_board_get_move_threshold();
     const int fire_threshold = uni_balance_board_get_fire_threshold();
 
-    // Low pass filter, assuming values arrive at the same framespeed
-    bb_state->smooth_down = mult_frac((bb->bl + bb->br) - bb_state->smooth_down, 6, 100);
-    bb_state->smooth_top = mult_frac((bb->tl + bb->tr) - bb_state->smooth_top, 6, 100);
-    bb_state->smooth_left = mult_frac((bb->tl + bb->bl) - bb_state->smooth_left, 6, 100);
-    bb_state->smooth_right = mult_frac((bb->tr + bb->br) - bb_state->smooth_right, 6, 100);
+    // Low pass filter (EMA), assuming values arrive at the same frame speed.
+    bb_state->smooth_down += mult_frac((bb->bl + bb->br) - bb_state->smooth_down, 6, 100);
+    bb_state->smooth_top += mult_frac((bb->tl + bb->tr) - bb_state->smooth_top, 6, 100);
+    bb_state->smooth_left += mult_frac((bb->tl + bb->bl) - bb_state->smooth_left, 6, 100);
+    bb_state->smooth_right += mult_frac((bb->tr + bb->br) - bb_state->smooth_right, 6, 100);
 
     logd("l=%d, r=%d, t=%d, d=%d\n", bb_state->smooth_left, bb_state->smooth_right, bb_state->smooth_top,
          bb_state->smooth_down);
