@@ -6,6 +6,7 @@
 
 #include <inttypes.h>
 #include <stdbool.h>
+#include <string.h>
 
 #include <btstack.h>
 
@@ -731,14 +732,20 @@ void uni_bt_bredr_on_hci_remote_name_request_complete(uint16_t channel, const ui
     bd_addr_t event_addr;
 
     ARG_UNUSED(channel);
-    ARG_UNUSED(size);
 
     logi("--> HCI_EVENT_REMOTE_NAME_REQUEST_COMPLETE\n");
+    if (size < 9) {
+        loge("HCI_EVENT_REMOTE_NAME_REQUEST_COMPLETE: truncated packet (size=%u)\n", size);
+        return;
+    }
+
     hci_event_remote_name_request_complete_get_bd_addr(packet, event_addr);
     d = uni_hid_device_get_instance_for_address(event_addr);
     if (d == NULL)
         return;
 
+    // Bluetooth HCI Remote_Name is at most 248 octets and is NOT guaranteed to be NUL-terminated.
+    char name_buf[249];
     const char* name = NULL;
     status = hci_event_remote_name_request_complete_get_status(packet);
     if (status) {
@@ -746,7 +753,15 @@ void uni_bt_bredr_on_hci_remote_name_request_complete(uint16_t channel, const ui
         logi("Failed to fetch name for %s, error = 0x%02x\n", bd_addr_to_str(event_addr), status);
         name = "Controller without name";
     } else {
-        name = hci_event_remote_name_request_complete_get_remote_name(packet);
+        size_t copy_len = size - 9;
+        if (copy_len > sizeof(name_buf) - 1) {
+            copy_len = sizeof(name_buf) - 1;
+        }
+        if (copy_len > 0) {
+            memcpy(name_buf, hci_event_remote_name_request_complete_get_remote_name(packet), copy_len);
+        }
+        name_buf[copy_len] = '\0';
+        name = name_buf;
     }
     logi("Name: '%s'\n", name);
     uni_hid_device_set_name(d, name);

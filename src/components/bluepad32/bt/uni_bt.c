@@ -340,6 +340,9 @@ void uni_bt_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* packe
 
     switch (packet_type) {
         case HCI_EVENT_PACKET:
+            if (size < 1) {
+                return;
+            }
             event = hci_event_packet_get_type(packet);
             switch (event) {
                 // HCI EVENTS
@@ -352,6 +355,10 @@ void uni_bt_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* packe
                         uni_bt_le_on_hci_event_encryption_change(packet, size);
                     break;
                 case HCI_EVENT_COMMAND_COMPLETE: {
+                    if (size <= 5) {
+                        loge("HCI_EVENT_COMMAND_COMPLETE: truncated packet (size=%u)\n", size);
+                        break;
+                    }
                     uint16_t opcode = hci_event_command_complete_get_command_opcode(packet);
                     const uint8_t* param = hci_event_command_complete_get_return_parameters(packet);
                     status = param[0];
@@ -372,6 +379,10 @@ void uni_bt_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* packe
                     break;
                 }
                 case HCI_EVENT_USER_CONFIRMATION_REQUEST:
+                    if (size < 12) {
+                        loge("HCI_EVENT_USER_CONFIRMATION_REQUEST: truncated packet (size=%u)\n", size);
+                        break;
+                    }
                     // inform about user confirmation request
                     logi("SSP User Confirmation Request with numeric value '%" PRIu32 "'\n",
                          little_endian_read_32(packet, 8));

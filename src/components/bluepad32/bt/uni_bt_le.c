@@ -313,7 +313,11 @@ static void parse_report(const uint8_t* packet, uint16_t size) {
     const uint8_t* report_data;
     uint16_t report_len;
 
-    ARG_UNUSED(size);
+    // GATTSERVICE_SUBEVENT_HID_REPORT carries a 9-byte header before the report payload.
+    if (size < 9) {
+        loge("BLE parser report: packet too short (%u)\n", size);
+        return;
+    }
 
     service_index = gattservice_subevent_hid_report_get_service_index(packet);
     hids_cid = gattservice_subevent_hid_report_get_hids_cid(packet);
@@ -336,6 +340,10 @@ static void parse_report(const uint8_t* packet, uint16_t size) {
     report_data = gattservice_subevent_hid_report_get_report(packet);
     report_len = gattservice_subevent_hid_report_get_report_len(packet);
     if (report_len < 1) {
+        return;
+    }
+    if (report_len > size - 9) {
+        loge("BLE parser report: report_len=%u exceeds packet payload (%u)\n", report_len, (unsigned int)(size - 9));
         return;
     }
 
@@ -660,7 +668,10 @@ void uni_bt_le_on_hci_event_gattservice_meta(const uint8_t* packet, uint16_t siz
     uint8_t event_type;
     uint16_t hids_cid;
 
-    UNUSED(size);
+    if (size < 3) {
+        loge("uni_bt_le_on_hci_event_gattservice_meta: packet too short (%u)\n", size);
+        return;
+    }
 
     event_type = hci_event_packet_get_type(packet);
     if (event_type != HCI_EVENT_GATTSERVICE_META) {
@@ -671,11 +682,13 @@ void uni_bt_le_on_hci_event_gattservice_meta(const uint8_t* packet, uint16_t siz
     code = hci_event_gattservice_meta_get_subevent_code(packet);
     switch (code) {
         case GATTSERVICE_SUBEVENT_SCAN_PARAMETERS_SERVICE_CONNECTED:
-            logi("PnP ID: vendor source ID 0x%02X, vendor ID 0x%02X, product ID 0x%02X, product version 0x%02X\n",
-                 gattservice_subevent_device_information_pnp_id_get_vendor_source_id(packet),
-                 gattservice_subevent_device_information_pnp_id_get_vendor_id(packet),
-                 gattservice_subevent_device_information_pnp_id_get_product_id(packet),
-                 gattservice_subevent_device_information_pnp_id_get_product_version(packet));
+            if (size < 6) {
+                loge("BLE: truncated SCAN_PARAMETERS_SERVICE_CONNECTED event (size=%u)\n", size);
+                break;
+            }
+            logi("Scan Parameters Service connected: con_handle=0x%04x, status=0x%02x\n",
+                 gattservice_subevent_scan_parameters_service_connected_get_con_handle(packet),
+                 gattservice_subevent_scan_parameters_service_connected_get_status(packet));
             break;
 
         case GATTSERVICE_SUBEVENT_DEVICE_INFORMATION_DONE:

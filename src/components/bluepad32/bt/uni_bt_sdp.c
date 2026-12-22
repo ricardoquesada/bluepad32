@@ -304,15 +304,21 @@ static void sdp_query_timeout(btstack_timer_source_t* ts) {
 void uni_handle_sdp_hid_query_result(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {
     ARG_UNUSED(packet_type);
     ARG_UNUSED(channel);
-    ARG_UNUSED(size);
 
     if (sdp_device == NULL) {
         loge("ERROR: uni_handle_sdp_hid_query_result. SDP device = NULL\n");
         return;
     }
+    if (size < 1) {
+        return;
+    }
 
     switch (hci_event_packet_get_type(packet)) {
         case SDP_EVENT_QUERY_ATTRIBUTE_VALUE: {
+            if (size < 11) {
+                loge("SDP HID query: truncated attribute value event (size=%u)\n", size);
+                break;
+            }
             uint16_t attr_len = 0;
             if (!sdp_accumulate_attribute_byte(packet, &attr_len)) {
                 break;
@@ -336,15 +342,21 @@ void uni_handle_sdp_hid_query_result(uint8_t packet_type, uint16_t channel, uint
 void uni_handle_sdp_pid_query_result(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {
     ARG_UNUSED(packet_type);
     ARG_UNUSED(channel);
-    ARG_UNUSED(size);
 
     if (sdp_device == NULL) {
         loge("ERROR: uni_handle_sdp_pid_query_result. SDP device = NULL\n");
         return;
     }
+    if (size < 1) {
+        return;
+    }
 
     switch (hci_event_packet_get_type(packet)) {
         case SDP_EVENT_QUERY_ATTRIBUTE_VALUE: {
+            if (size < 11) {
+                loge("SDP PID query: truncated attribute value event (size=%u)\n", size);
+                break;
+            }
             uint16_t attr_len = 0;
             if (!sdp_accumulate_attribute_byte(packet, &attr_len)) {
                 break;
