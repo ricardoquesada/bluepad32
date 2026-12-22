@@ -99,6 +99,41 @@ bool uni_bt_incoming_connections_is_allowed(void);
 void uni_bt_enable_service_safe(bool enabled);
 
 /**
+ * @brief Sets the BLE service advertised device name on the BTstack main thread (Thread-safe).
+ * @param name UTF-8 device name string, or NULL/empty to reset to default.
+ */
+void uni_bt_service_set_name_safe(const char* name);
+
+/**
+ * @brief Sets the BLE service session password on the BTstack main thread (Thread-safe).
+ * @param password UTF-8 password string, or NULL/empty to clear password protection.
+ */
+void uni_bt_service_set_password_safe(const char* password);
+
+/**
+ * @brief Lists allowlist addresses on the BTstack main thread (Thread-safe).
+ */
+void uni_bt_allowlist_list_safe(void);
+
+/**
+ * @brief Adds an address to the Bluetooth allowlist on the BTstack main thread (Thread-safe).
+ * @param addr Bluetooth address to add.
+ */
+void uni_bt_allowlist_add_addr_safe(bd_addr_t addr);
+
+/**
+ * @brief Removes an address from the Bluetooth allowlist on the BTstack main thread (Thread-safe).
+ * @param addr Bluetooth address to remove.
+ */
+void uni_bt_allowlist_remove_addr_safe(bd_addr_t addr);
+
+/**
+ * @brief Enables or disables Bluetooth allowlist enforcement on the BTstack main thread (Thread-safe).
+ * @param enabled True to enforce allowlist, false otherwise.
+ */
+void uni_bt_allowlist_set_enabled_safe(bool enabled);
+
+/**
  * @brief Disconnects a device by its index (Thread-safe).
  * @param device_idx The index of the device to disconnect.
  */

@@ -4492,6 +4492,88 @@ TEST(bt_bredr_remote_name_non_nul_248b_and_truncated_hci_sdp) {
 }
 
 // ============================================================================
+// Thread-safe uni_bt_*_safe() slot pool burst & reuse test
+// ============================================================================
+
+TEST(bt_safe_callback_burst_and_slot_reuse) {
+    reset_test_fixture();
+
+    // Ensure no leftover run-loop callbacks before starting.
+    btstack_run_loop_base_execute_callbacks();
+    ASSERT_EQ(NULL, btstack_run_loop_base_callbacks);
+
+    // 1. Burst 12 safe calls (> CMD_CALLBACK_MAX = 8) before draining the BTstack run loop.
+    // The first 8 calls must enqueue cleanly into the 8 static slots, and calls 9..12 must
+    // be dropped rather than overwriting an in-flight btstack_linked_item_t node and creating
+    // a cycle in btstack_run_loop_base_callbacks.
+    for (int i = 0; i < 6; i++) {
+        uni_bt_start_scanning_and_autoconnect_safe();
+        uni_bt_stop_scanning_safe();
+    }
+
+    // Walk btstack_run_loop_base_callbacks with a bounded loop to verify acyclicity and exact count (8).
+    int queued_count = 0;
+    btstack_linked_item_t* it = (btstack_linked_item_t*)btstack_run_loop_base_callbacks;
+    while (it != NULL && queued_count < 32) {
+        queued_count++;
+        it = it->next;
+    }
+    EXPECT_EQ(8, queued_count);
+    EXPECT_EQ(NULL, it);
+
+    // Drain all 8 queued callbacks; each slot must release its in_use flag.
+    int prev_oob = g_oob_event_count;
+    btstack_run_loop_base_execute_callbacks();
+    EXPECT_EQ(NULL, btstack_run_loop_base_callbacks);
+    EXPECT_EQ(prev_oob + 8, g_oob_event_count);
+    EXPECT_FALSE(uni_bt_is_scanning());
+
+    // 2. Verify all 8 slots were released and are reusable across the safe wrappers
+    // (BLE service name/password/enable and allowlist add/remove/list/enable).
+    bd_addr_t addr1 = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01};
+    bd_addr_t addr2 = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02};
+
+    uni_bt_service_set_name_safe("SafeName");
+    uni_bt_service_set_password_safe("safepass");
+    uni_bt_allowlist_add_addr_safe(addr1);
+    uni_bt_allowlist_add_addr_safe(addr2);
+    uni_bt_allowlist_set_enabled_safe(true);
+    uni_bt_allowlist_list_safe();
+    uni_bt_allowlist_remove_addr_safe(addr2);
+    uni_bt_start_scanning_and_autoconnect_safe();
+
+    // All 8 slots should be queued again cleanly.
+    queued_count = 0;
+    it = (btstack_linked_item_t*)btstack_run_loop_base_callbacks;
+    while (it != NULL && queued_count < 32) {
+        queued_count++;
+        it = it->next;
+    }
+    EXPECT_EQ(8, queued_count);
+    EXPECT_EQ(NULL, it);
+
+    btstack_run_loop_base_execute_callbacks();
+    EXPECT_EQ(NULL, btstack_run_loop_base_callbacks);
+
+    EXPECT_EQ(0, strcmp("SafeName", uni_bt_service_get_name()));
+    EXPECT_TRUE(uni_bt_service_is_password_required());
+    EXPECT_TRUE(uni_bt_allowlist_is_enabled());
+    EXPECT_TRUE(uni_bt_allowlist_is_allowed_addr(addr1));
+    EXPECT_FALSE(uni_bt_allowlist_is_allowed_addr(addr2));
+    EXPECT_TRUE(uni_bt_is_scanning());
+
+    // Clean up scanning and service state for any subsequent tests.
+    uni_bt_stop_scanning_safe();
+    uni_bt_service_set_password_safe("");
+    uni_bt_service_set_name_safe("Bluepad32");
+    uni_bt_allowlist_set_enabled_safe(false);
+    btstack_run_loop_base_execute_callbacks();
+    EXPECT_FALSE(uni_bt_is_scanning());
+    EXPECT_FALSE(uni_bt_service_is_password_required());
+    EXPECT_FALSE(uni_bt_allowlist_is_enabled());
+}
+
+// ============================================================================
 // Main Test Runner
 // ============================================================================
 
@@ -4534,6 +4616,7 @@ int main(void) {
     RUN_TEST(bt_bredr_duplicate_inquiry_and_timer_rearm_safety);
     RUN_TEST(bt_le_scan_params_and_short_hid_report);
     RUN_TEST(bt_bredr_remote_name_non_nul_248b_and_truncated_hci_sdp);
+    RUN_TEST(bt_safe_callback_burst_and_slot_reuse);
 
     return test_summary();
 }

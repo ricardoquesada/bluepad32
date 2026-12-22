@@ -54,13 +54,16 @@
 
 #include "bt/uni_bt.h"
 
-#include <btstack.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
+#include <btstack.h>
+
 #include "sdkconfig.h"
 
+#include "bt/uni_bt_allowlist.h"
 #include "bt/uni_bt_bredr.h"
 #include "bt/uni_bt_hci_cmd.h"
 #include "bt/uni_bt_le.h"
@@ -76,14 +79,10 @@
 // globals
 bd_addr_t uni_local_bd_addr;
 
-// Used to implement connection timeout and reconnect timer
-// User can schedule up to "MAX" safe calls per loop.
+// Fixed-size slot pool for marshaling cross-thread commands to the BTstack main loop.
+// Each slot tracks ownership atomically so an in-flight registration node in BTstack's
+// linked list can never be overwritten before the main loop pops and executes it.
 #define CMD_CALLBACK_MAX 8
-static btstack_context_callback_registration_t cmd_callback_registration[CMD_CALLBACK_MAX];
-static int cmd_callback_idx = 0;
-
-static bool bt_scanning_enabled;
-static bool bt_allow_incoming_connections = true;
 
 enum {
     CMD_BT_DEL_KEYS,
@@ -94,7 +93,35 @@ enum {
     CMD_DISCONNECT_DEVICE,
     CMD_BLE_SERVICE_ENABLE,
     CMD_BLE_SERVICE_DISABLE,
+    CMD_BLE_SERVICE_SET_NAME,
+    CMD_BLE_SERVICE_SET_PASSWORD,
+    CMD_ALLOWLIST_LIST,
+    CMD_ALLOWLIST_ADD_ADDR,
+    CMD_ALLOWLIST_REMOVE_ADDR,
+    CMD_ALLOWLIST_SET_ENABLED,
 };
+
+typedef struct {
+    btstack_context_callback_registration_t registration;
+    atomic_bool in_use;
+    uint16_t cmd;
+
+    union {
+        uint16_t device_idx;
+        bd_addr_t addr;
+        bool enabled;
+        char str[UNI_BT_SERVICE_PASSWORD_MAX_LEN + 1];
+    } arg;
+} bt_cmd_slot_t;
+
+_Static_assert(UNI_BT_SERVICE_NAME_MAX_LEN <= UNI_BT_SERVICE_PASSWORD_MAX_LEN,
+               "bt_cmd_slot_t.arg.str must hold both BLE service name and password");
+
+static bt_cmd_slot_t cmd_slots[CMD_CALLBACK_MAX];
+static atomic_uint cmd_callback_cursor;
+
+static bool bt_scanning_enabled;
+static bool bt_allow_incoming_connections = true;
 
 static void bluetooth_del_keys(void) {
     if (IS_ENABLED(UNI_ENABLE_BREDR))
@@ -180,11 +207,43 @@ static void on_hci_disconnection_complete(uint16_t channel, const uint8_t* packe
 }
 
 static void cmd_callback(void* context) {
-    uni_hid_device_t* d;
-    unsigned long ctx = (unsigned long)context;
-    uint16_t cmd = ctx & 0xffff;
-    uint16_t args = (ctx >> 16) & 0xffff;
+    bt_cmd_slot_t* slot = (bt_cmd_slot_t*)context;
+    if (!slot) {
+        return;
+    }
 
+    // Copy command and payload before releasing the slot. BTstack already popped
+    // &slot->registration from its callback list before invoking this callback.
+    uint16_t cmd = slot->cmd;
+    uint16_t device_idx = 0;
+    bd_addr_t addr = {0};
+    bool enabled = false;
+    char str[UNI_BT_SERVICE_PASSWORD_MAX_LEN + 1];
+    str[0] = '\0';
+
+    switch (cmd) {
+        case CMD_DISCONNECT_DEVICE:
+            device_idx = slot->arg.device_idx;
+            break;
+        case CMD_BLE_SERVICE_SET_NAME:
+        case CMD_BLE_SERVICE_SET_PASSWORD:
+            memcpy(str, slot->arg.str, sizeof(str));
+            str[sizeof(str) - 1] = '\0';
+            break;
+        case CMD_ALLOWLIST_ADD_ADDR:
+        case CMD_ALLOWLIST_REMOVE_ADDR:
+            bd_addr_copy(addr, slot->arg.addr);
+            break;
+        case CMD_ALLOWLIST_SET_ENABLED:
+            enabled = slot->arg.enabled;
+            break;
+        default:
+            break;
+    }
+
+    atomic_store_explicit(&slot->in_use, false, memory_order_release);
+
+    uni_hid_device_t* d;
     switch (cmd) {
         case CMD_BT_DEL_KEYS:
             bluetooth_del_keys();
@@ -202,9 +261,9 @@ static void cmd_callback(void* context) {
             uni_hid_device_dump_all();
             break;
         case CMD_DISCONNECT_DEVICE:
-            d = uni_hid_device_get_instance_for_idx(args);
+            d = uni_hid_device_get_instance_for_idx(device_idx);
             if (!d) {
-                loge("cmd_callback: Invalid device index: %d\n", args);
+                loge("cmd_callback: Invalid device index: %u\n", device_idx);
                 return;
             }
             uni_hid_device_disconnect(d);
@@ -216,15 +275,57 @@ static void cmd_callback(void* context) {
         case CMD_BLE_SERVICE_DISABLE:
             uni_bt_service_set_enabled(false);
             break;
+        case CMD_BLE_SERVICE_SET_NAME:
+            uni_bt_service_set_name(str);
+            break;
+        case CMD_BLE_SERVICE_SET_PASSWORD:
+            uni_bt_service_set_password(str);
+            break;
+        case CMD_ALLOWLIST_LIST:
+            uni_bt_allowlist_list();
+            break;
+        case CMD_ALLOWLIST_ADD_ADDR:
+            uni_bt_allowlist_add_addr(addr);
+            break;
+        case CMD_ALLOWLIST_REMOVE_ADDR:
+            uni_bt_allowlist_remove_addr(addr);
+            break;
+        case CMD_ALLOWLIST_SET_ENABLED:
+            uni_bt_allowlist_set_enabled(enabled);
+            break;
         default:
             loge("Unknown command: %#x\n", cmd);
             break;
     }
 }
 
-static btstack_context_callback_registration_t* get_next_callback_registration(void) {
-    cmd_callback_idx = (cmd_callback_idx + 1) % CMD_CALLBACK_MAX;
-    return &cmd_callback_registration[cmd_callback_idx];
+static bt_cmd_slot_t* acquire_cmd_slot(void) {
+    unsigned int start = atomic_fetch_add_explicit(&cmd_callback_cursor, 1, memory_order_relaxed);
+    for (unsigned int i = 0; i < CMD_CALLBACK_MAX; i++) {
+        unsigned int idx = (start + i) % CMD_CALLBACK_MAX;
+        bool expected = false;
+        if (atomic_compare_exchange_strong_explicit(&cmd_slots[idx].in_use, &expected, true, memory_order_acquire,
+                                                    memory_order_relaxed)) {
+            return &cmd_slots[idx];
+        }
+    }
+    loge("uni_bt: command callback queue full (%d slots busy), dropping command\n", CMD_CALLBACK_MAX);
+    return NULL;
+}
+
+static void submit_cmd_slot(bt_cmd_slot_t* slot) {
+    slot->registration.callback = &cmd_callback;
+    slot->registration.context = slot;
+    btstack_run_loop_execute_on_main_thread(&slot->registration);
+}
+
+static void enqueue_simple_cmd(uint16_t cmd) {
+    bt_cmd_slot_t* slot = acquire_cmd_slot();
+    if (!slot) {
+        return;
+    }
+    slot->cmd = cmd;
+    submit_cmd_slot(slot);
 }
 
 //
@@ -232,10 +333,7 @@ static btstack_context_callback_registration_t* get_next_callback_registration(v
 //
 
 void uni_bt_del_keys_safe(void) {
-    btstack_context_callback_registration_t* cmd = get_next_callback_registration();
-    cmd->callback = &cmd_callback;
-    cmd->context = (void*)CMD_BT_DEL_KEYS;
-    btstack_run_loop_execute_on_main_thread(cmd);
+    enqueue_simple_cmd(CMD_BT_DEL_KEYS);
 }
 
 void uni_bt_del_keys_unsafe(void) {
@@ -243,10 +341,7 @@ void uni_bt_del_keys_unsafe(void) {
 }
 
 void uni_bt_list_keys_safe(void) {
-    btstack_context_callback_registration_t* cmd = get_next_callback_registration();
-    cmd->callback = &cmd_callback;
-    cmd->context = (void*)CMD_BT_LIST_KEYS;
-    btstack_run_loop_execute_on_main_thread(cmd);
+    enqueue_simple_cmd(CMD_BT_LIST_KEYS);
 }
 
 void uni_bt_list_keys_unsafe(void) {
@@ -261,17 +356,11 @@ void uni_bt_enable_new_connections_safe(bool enabled) {
 }
 
 void uni_bt_start_scanning_and_autoconnect_safe(void) {
-    btstack_context_callback_registration_t* cmd = get_next_callback_registration();
-    cmd->callback = &cmd_callback;
-    cmd->context = (void*)CMD_BT_START_SCANNING;
-    btstack_run_loop_execute_on_main_thread(cmd);
+    enqueue_simple_cmd(CMD_BT_START_SCANNING);
 }
 
 void uni_bt_stop_scanning_safe(void) {
-    btstack_context_callback_registration_t* cmd = get_next_callback_registration();
-    cmd->callback = &cmd_callback;
-    cmd->context = (void*)CMD_BT_STOP_SCANNING;
-    btstack_run_loop_execute_on_main_thread(cmd);
+    enqueue_simple_cmd(CMD_BT_STOP_SCANNING);
 }
 
 void uni_bt_enable_new_connections_unsafe(bool enabled) {
@@ -306,25 +395,87 @@ bool uni_bt_incoming_connections_is_allowed(void) {
 }
 
 void uni_bt_dump_devices_safe(void) {
-    btstack_context_callback_registration_t* cmd = get_next_callback_registration();
-    cmd->callback = &cmd_callback;
-    cmd->context = (void*)CMD_DUMP_DEVICES;
-    btstack_run_loop_execute_on_main_thread(cmd);
+    enqueue_simple_cmd(CMD_DUMP_DEVICES);
 }
 
 void uni_bt_disconnect_device_safe(int device_idx) {
-    btstack_context_callback_registration_t* cmd = get_next_callback_registration();
-    unsigned long idx = (unsigned long)device_idx;
-    cmd->callback = &cmd_callback;
-    cmd->context = (void*)(CMD_DISCONNECT_DEVICE | (idx << 16));
-    btstack_run_loop_execute_on_main_thread(cmd);
+    if (device_idx < 0 || device_idx >= CONFIG_BLUEPAD32_MAX_DEVICES) {
+        loge("uni_bt_disconnect_device_safe: Invalid device index: %d\n", device_idx);
+        return;
+    }
+    bt_cmd_slot_t* slot = acquire_cmd_slot();
+    if (!slot) {
+        return;
+    }
+    slot->cmd = CMD_DISCONNECT_DEVICE;
+    slot->arg.device_idx = (uint16_t)device_idx;
+    submit_cmd_slot(slot);
 }
 
 void uni_bt_enable_service_safe(bool enabled) {
-    btstack_context_callback_registration_t* cmd = get_next_callback_registration();
-    cmd->callback = &cmd_callback;
-    cmd->context = (void*)(enabled ? (intptr_t)CMD_BLE_SERVICE_ENABLE : (intptr_t)CMD_BLE_SERVICE_DISABLE);
-    btstack_run_loop_execute_on_main_thread(cmd);
+    enqueue_simple_cmd(enabled ? CMD_BLE_SERVICE_ENABLE : CMD_BLE_SERVICE_DISABLE);
+}
+
+void uni_bt_service_set_name_safe(const char* name) {
+    bt_cmd_slot_t* slot = acquire_cmd_slot();
+    if (!slot) {
+        return;
+    }
+    slot->cmd = CMD_BLE_SERVICE_SET_NAME;
+    memset(slot->arg.str, 0, sizeof(slot->arg.str));
+    if (name != NULL) {
+        strncpy(slot->arg.str, name, UNI_BT_SERVICE_NAME_MAX_LEN);
+        slot->arg.str[UNI_BT_SERVICE_NAME_MAX_LEN] = '\0';
+    }
+    submit_cmd_slot(slot);
+}
+
+void uni_bt_service_set_password_safe(const char* password) {
+    bt_cmd_slot_t* slot = acquire_cmd_slot();
+    if (!slot) {
+        return;
+    }
+    slot->cmd = CMD_BLE_SERVICE_SET_PASSWORD;
+    memset(slot->arg.str, 0, sizeof(slot->arg.str));
+    if (password != NULL) {
+        strncpy(slot->arg.str, password, UNI_BT_SERVICE_PASSWORD_MAX_LEN);
+        slot->arg.str[UNI_BT_SERVICE_PASSWORD_MAX_LEN] = '\0';
+    }
+    submit_cmd_slot(slot);
+}
+
+void uni_bt_allowlist_list_safe(void) {
+    enqueue_simple_cmd(CMD_ALLOWLIST_LIST);
+}
+
+void uni_bt_allowlist_add_addr_safe(bd_addr_t addr) {
+    bt_cmd_slot_t* slot = acquire_cmd_slot();
+    if (!slot) {
+        return;
+    }
+    slot->cmd = CMD_ALLOWLIST_ADD_ADDR;
+    bd_addr_copy(slot->arg.addr, addr);
+    submit_cmd_slot(slot);
+}
+
+void uni_bt_allowlist_remove_addr_safe(bd_addr_t addr) {
+    bt_cmd_slot_t* slot = acquire_cmd_slot();
+    if (!slot) {
+        return;
+    }
+    slot->cmd = CMD_ALLOWLIST_REMOVE_ADDR;
+    bd_addr_copy(slot->arg.addr, addr);
+    submit_cmd_slot(slot);
+}
+
+void uni_bt_allowlist_set_enabled_safe(bool enabled) {
+    bt_cmd_slot_t* slot = acquire_cmd_slot();
+    if (!slot) {
+        return;
+    }
+    slot->cmd = CMD_ALLOWLIST_SET_ENABLED;
+    slot->arg.enabled = enabled;
+    submit_cmd_slot(slot);
 }
 
 void uni_bt_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {

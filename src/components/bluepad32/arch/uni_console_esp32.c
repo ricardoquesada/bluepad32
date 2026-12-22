@@ -13,6 +13,10 @@
 
 #include "sdkconfig.h"
 
+#if CONFIG_BLUEPAD32_CONSOLE_NVS_COMMAND_ENABLE
+#include <cmd_nvs.h>
+#endif  // CONFIG_BLUEPAD32_CONSOLE_NVS_COMMAND_ENABLE
+
 #include "bt/uni_bt.h"
 #include "bt/uni_bt_allowlist.h"
 #include "bt/uni_bt_le.h"
@@ -324,7 +328,14 @@ static int disconnect_device(int argc, char** argv) {
 }
 
 static int allowlist_list(int argc, char** argv) {
-    uni_bt_allowlist_list();
+    ARG_UNUSED(argc);
+    ARG_UNUSED(argv);
+
+    uni_bt_allowlist_list_safe();
+
+    // This function prints to console. print bp32> after a delay
+    TickType_t ticks = pdMS_TO_TICKS(250);
+    vTaskDelay(ticks);
     return 0;
 }
 
@@ -342,7 +353,7 @@ static int allowlist_add_addr(int argc, char** argv) {
              allowlist_addr_args.addr->sval[0]);
         return 1;
     }
-    uni_bt_allowlist_add_addr(addr);
+    uni_bt_allowlist_add_addr_safe(addr);
     return 0;
 }
 
@@ -360,7 +371,7 @@ static int allowlist_remove_addr(int argc, char** argv) {
              allowlist_addr_args.addr->sval[0]);
         return 1;
     }
-    uni_bt_allowlist_remove_addr(addr);
+    uni_bt_allowlist_remove_addr_safe(addr);
     return 0;
 }
 
@@ -378,7 +389,7 @@ static int allowlist_enable(int argc, char** argv) {
 
     enabled = allowlist_enable_args.enabled->ival[0];
 
-    uni_bt_allowlist_set_enabled(enabled);
+    uni_bt_allowlist_set_enabled_safe(!!enabled);
     return 0;
 }
 
@@ -443,7 +454,7 @@ static int ble_service_enable(int argc, char** argv) {
     }
 
     enabled = ble_service_enable_args.enabled->ival[0];
-    uni_bt_service_set_enabled(!!enabled);
+    uni_bt_enable_service_safe(!!enabled);
     return 0;
 }
 
@@ -457,8 +468,8 @@ static int ble_service_name(int argc, char** argv) {
         return 0;
     }
 
-    uni_bt_service_set_name(ble_service_name_args.name->sval[0]);
-    logi("BLE Service Name set to: '%s'\n", uni_bt_service_get_name());
+    uni_bt_service_set_name_safe(ble_service_name_args.name->sval[0]);
+    logi("BLE Service Name updated\n");
     return 0;
 }
 
@@ -475,10 +486,10 @@ static int ble_service_password(int argc, char** argv) {
 
     const char* pass = ble_service_password_args.password->sval[0];
     if (pass[0] == '\0' || strcmp(pass, "none") == 0 || strcmp(pass, "clear") == 0) {
-        uni_bt_service_set_password("");
+        uni_bt_service_set_password_safe("");
         logi("BLE Service Password cleared (Open)\n");
     } else {
-        uni_bt_service_set_password(pass);
+        uni_bt_service_set_password_safe(pass);
         logi("BLE Service Password updated\n");
     }
     return 0;
@@ -793,13 +804,7 @@ void uni_console_init(void) {
     repl_config.prompt = PROMPT_STR ">";
     repl_config.max_cmdline_length = 80;  // CONFIG_CONSOLE_MAX_COMMAND_LINE_LENGTH;
 
-#if CONFIG_CONSOLE_STORE_HISTORY
-    initialize_filesystem();
-    repl_config.history_save_path = HISTORY_PATH;
-    ESP_LOGI(TAG, "Command history enabled");
-#else
     ESP_LOGI(TAG, "Command history disabled");
-#endif
 
     /* Register commands */
     esp_console_register_help_command();
@@ -821,8 +826,5 @@ void uni_console_init(void) {
 #endif
 
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
-
-    // Should not happen
-    // vTaskDelete(NULL);
 #endif  // CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE
 }
