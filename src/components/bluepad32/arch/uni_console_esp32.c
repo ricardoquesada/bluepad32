@@ -167,11 +167,11 @@ static int list_devices(int argc, char** argv) {
 }
 
 static void print_mouse_scale(void) {
-    char buf[32];
+    char buf[64];
     float scale = uni_mouse_quadrature_get_scale_factor();
 
     // ets_printf() doesn't support "%f"
-    sprintf(buf, "%f\n", scale);
+    snprintf(buf, sizeof(buf), "%f\n", scale);
     logi("%s", buf);
 }
 
@@ -337,7 +337,11 @@ static int allowlist_add_addr(int argc, char** argv) {
         return 1;
     }
 
-    sscanf_bd_addr(allowlist_addr_args.addr->sval[0], addr);
+    if (!sscanf_bd_addr(allowlist_addr_args.addr->sval[0], addr)) {
+        loge("Invalid Bluetooth address: '%s' (expected format: 01:23:45:67:89:ab)\n",
+             allowlist_addr_args.addr->sval[0]);
+        return 1;
+    }
     uni_bt_allowlist_add_addr(addr);
     return 0;
 }
@@ -351,7 +355,11 @@ static int allowlist_remove_addr(int argc, char** argv) {
         return 1;
     }
 
-    sscanf_bd_addr(allowlist_addr_args.addr->sval[0], addr);
+    if (!sscanf_bd_addr(allowlist_addr_args.addr->sval[0], addr)) {
+        loge("Invalid Bluetooth address: '%s' (expected format: 01:23:45:67:89:ab)\n",
+             allowlist_addr_args.addr->sval[0]);
+        return 1;
+    }
     uni_bt_allowlist_remove_addr(addr);
     return 0;
 }
