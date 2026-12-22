@@ -4157,6 +4157,227 @@ TEST(bt_service_allowed_hid_types_ac10_and_discovery_prefilter) {
 }
 
 // ============================================================================
+// 25. TEST(bt_allowlist_rejects_zero_addr_when_enforced)
+// ============================================================================
+
+/**
+ * @brief Regression test verifying that `00:00:00:00:00:00` (the empty-slot sentinel)
+ * can never bypass the Bluetooth MAC allowlist when enforcement is enabled.
+ */
+TEST(bt_allowlist_rejects_zero_addr_when_enforced) {
+    reset_test_fixture();
+
+    bd_addr_t zero_addr = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    bd_addr_t allowed_addr = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01};
+    bd_addr_t other_addr = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02};
+
+    // 1. Enforcement disabled -> all addresses (including zero_addr) are allowed.
+    uni_bt_allowlist_set_enabled(false);
+    EXPECT_TRUE(uni_bt_allowlist_is_allowed_addr(zero_addr));
+
+    // 2. Enforcement enabled with empty allowlist -> zero_addr MUST be rejected.
+    uni_bt_allowlist_set_enabled(true);
+    EXPECT_FALSE(uni_bt_allowlist_is_allowed_addr(zero_addr));
+    EXPECT_FALSE(uni_bt_allowlist_is_allowed_addr(other_addr));
+
+    // Incoming L2CAP connection from 00:00:00:00:00:00 must be declined (no device assigned CID 0x0068).
+    uint8_t pkt[16];
+    build_l2cap_incoming_conn_pkt(pkt, zero_addr, 0x0058, PSM_HID_CONTROL, 0x0068, 0x0078);
+    uni_bt_packet_handler(HCI_EVENT_PACKET, 0x0068, pkt, sizeof(pkt));
+    EXPECT_EQ(NULL, uni_hid_device_get_instance_for_cid(0x0068));
+
+    // 3. Enforcement enabled with partially populated allowlist (empty sentinel slots remain)
+    //    -> allowed_addr passes, zero_addr MUST still be rejected.
+    EXPECT_TRUE(uni_bt_allowlist_add_addr(allowed_addr));
+    EXPECT_FALSE(uni_bt_allowlist_add_addr(zero_addr));
+    EXPECT_TRUE(uni_bt_allowlist_is_allowed_addr(allowed_addr));
+    EXPECT_FALSE(uni_bt_allowlist_is_allowed_addr(zero_addr));
+    EXPECT_FALSE(uni_bt_allowlist_is_allowed_addr(other_addr));
+
+    uni_bt_allowlist_set_enabled(false);
+}
+
+// ============================================================================
+// 26. TEST(bt_service_ignores_master_role_and_survives_deinit_with_pending_indication)
+// ============================================================================
+
+/**
+ * @brief Regression test for two `uni_bt_service` bugs:
+ * 1. Outgoing BLE controller connections (`HCI_ROLE_MASTER`) must be ignored in
+ *    `ATT_EVENT_CONNECTED` so they never steal the sole peripheral client slot or
+ *    receive unsolicited `0x2A05` Service Changed indications.
+ * 2. `uni_bt_service_deinit()` / `uni_bt_service_init()` must never zero a linked
+ *    `btstack_context_callback_registration_t` while it remains queued in
+ *    `hci_connection->att_server.indication_requests`.
+ */
+TEST(bt_service_ignores_master_role_and_survives_deinit_with_pending_indication) {
+    reset_test_fixture();
+
+    uni_bt_service_set_enabled(false);
+    uni_bt_service_set_password("secret123");
+    uni_bt_service_set_enabled(true);
+    btstack_run_loop_base_timers = NULL;
+
+    // 1. Establish outgoing Central/Master LE connection (handle 0x0060, HCI_ROLE_MASTER):
+    bd_addr_t controller_addr = {0xAA, 0x11, 0x22, 0x33, 0x44, 0x60};
+    uint8_t le_master_evt[21];
+    memset(le_master_evt, 0, sizeof(le_master_evt));
+    le_master_evt[0] = HCI_EVENT_LE_META;
+    le_master_evt[1] = 19;
+    le_master_evt[2] = HCI_SUBEVENT_LE_CONNECTION_COMPLETE;
+    le_master_evt[3] = ERROR_CODE_SUCCESS;
+    little_endian_store_16(le_master_evt, 4, 0x0060);
+    le_master_evt[6] = HCI_ROLE_MASTER;
+    le_master_evt[7] = BD_ADDR_TYPE_LE_PUBLIC;
+    put_bd_addr_reversed(&le_master_evt[8], controller_addr);
+    little_endian_store_16(le_master_evt, 14, 0x0018);
+    little_endian_store_16(le_master_evt, 18, 0x0048);
+
+    g_transport_packet_handler(HCI_EVENT_PACKET, le_master_evt, sizeof(le_master_evt));
+    EXPECT_EQ(HCI_ROLE_MASTER, gap_get_role(0x0060));
+    // Master-role controller must NOT arm the 0x2A05 Service Changed timer.
+    EXPECT_EQ(NULL, btstack_run_loop_base_timers);
+
+    // 2. Establish incoming Peripheral/Slave LE connection (handle 0x0061, HCI_ROLE_SLAVE):
+    bd_addr_t client_addr = {0xBB, 0x11, 0x22, 0x33, 0x44, 0x61};
+    uint8_t le_slave_evt[21];
+    memset(le_slave_evt, 0, sizeof(le_slave_evt));
+    le_slave_evt[0] = HCI_EVENT_LE_META;
+    le_slave_evt[1] = 19;
+    le_slave_evt[2] = HCI_SUBEVENT_LE_CONNECTION_COMPLETE;
+    le_slave_evt[3] = ERROR_CODE_SUCCESS;
+    little_endian_store_16(le_slave_evt, 4, 0x0061);
+    le_slave_evt[6] = HCI_ROLE_SLAVE;
+    le_slave_evt[7] = BD_ADDR_TYPE_LE_PUBLIC;
+    put_bd_addr_reversed(&le_slave_evt[8], client_addr);
+    little_endian_store_16(le_slave_evt, 14, 0x0018);
+    little_endian_store_16(le_slave_evt, 18, 0x0048);
+
+    g_transport_packet_handler(HCI_EVENT_PACKET, le_slave_evt, sizeof(le_slave_evt));
+    EXPECT_EQ(HCI_ROLE_SLAVE, gap_get_role(0x0061));
+    // Slave-role companion app DOES claim the client slot and arms the Service Changed timer.
+    ASSERT_NE(NULL, btstack_run_loop_base_timers);
+
+    att_connection_t att_conn;
+    memset(&att_conn, 0, sizeof(att_conn));
+    att_conn.con_handle = 0x0061;
+    att_conn.mtu = 185;
+    att_conn.max_mtu = 185;
+    uint8_t rsp_buf[256];
+
+    // Authenticate on 0x0061 -> proves 0x0060 did not steal client_connections[0].
+    uint16_t rsp_len = send_att_write_req(
+        &att_conn, ATT_CHARACTERISTIC_4627C4A4_AC0E_46B9_B688_AFC5C1BF7F63_01_VALUE_HANDLE, "secret123", 9, rsp_buf);
+    ASSERT_EQ(1, rsp_len);
+    EXPECT_EQ(ATT_WRITE_RESPONSE, rsp_buf[0]);
+
+    // Disconnect master-role controller 0x0060 -> 0x0061 must remain authenticated.
+    uint8_t disc_master_evt[6] = {HCI_EVENT_DISCONNECTION_COMPLETE, 4, 0x00, 0x60, 0x00, 0x13};
+    g_transport_packet_handler(HCI_EVENT_PACKET, disc_master_evt, sizeof(disc_master_evt));
+
+    rsp_len =
+        send_att_read_req(&att_conn, ATT_CHARACTERISTIC_4627C4A4_AC0E_46B9_B688_AFC5C1BF7F63_01_VALUE_HANDLE, rsp_buf);
+    ASSERT_EQ(2, rsp_len);
+    EXPECT_EQ(UNI_BT_SERVICE_AUTH_STATE_AUTHENTICATED, rsp_buf[1]);
+
+    // 3. Hold an in-flight indication on 0x0061 (so ATT_SERVER_RUN_PHASE_2_INDICATIONS defers
+    //    dispatch) and fire the Service Changed timer to link `service_changed_indication_cb`
+    //    into `hci_connection->att_server.indication_requests`.
+    hci_connection_t* conn_slave = hci_connection_for_handle(0x0061);
+    ASSERT_NE(NULL, conn_slave);
+    conn_slave->att_server.value_indication_handle = ATT_CHARACTERISTIC_GATT_SERVICE_CHANGED_01_VALUE_HANDLE;
+
+    btstack_timer_source_t* sc_timer = (btstack_timer_source_t*)btstack_run_loop_base_timers;
+    ASSERT_NE(NULL, sc_timer);
+    btstack_run_loop_remove_timer(sc_timer);
+    sc_timer->process(sc_timer);
+
+    ASSERT_NE(NULL, conn_slave->att_server.indication_requests);
+    btstack_context_callback_registration_t* linked_cb =
+        (btstack_context_callback_registration_t*)conn_slave->att_server.indication_requests;
+    ASSERT_NE(NULL, linked_cb->callback);
+
+    // Firing the retry timer while the indication is still pending must not duplicate or corrupt the list.
+    btstack_timer_source_t* retry_timer = (btstack_timer_source_t*)btstack_run_loop_base_timers;
+    ASSERT_NE(NULL, retry_timer);
+    btstack_run_loop_remove_timer(retry_timer);
+    retry_timer->process(retry_timer);
+    EXPECT_EQ(1, btstack_linked_list_count(&conn_slave->att_server.indication_requests));
+
+    // 4. Call deinit() then init() while `service_changed_indication_cb` is STILL linked in BTstack!
+    uni_bt_service_deinit();
+    EXPECT_NE(NULL, linked_cb->callback);
+    uni_bt_service_init();
+    EXPECT_NE(NULL, linked_cb->callback);
+
+    // Simulate BTstack ATT_SERVER_RUN_PHASE_2_INDICATIONS popping and invoking the linked callback:
+    // must not dereference NULL or send an indication on an unowned connection handle.
+    conn_slave->att_server.value_indication_handle = 0;
+    btstack_linked_list_remove(&conn_slave->att_server.indication_requests, (btstack_linked_item_t*)linked_cb);
+    linked_cb->callback(linked_cb->context);
+
+    // Clean up slave connection and restore service state.
+    uint8_t disc_slave_evt[6] = {HCI_EVENT_DISCONNECTION_COMPLETE, 4, 0x00, 0x61, 0x00, 0x13};
+    g_transport_packet_handler(HCI_EVENT_PACKET, disc_slave_evt, sizeof(disc_slave_evt));
+    uni_bt_service_set_password("");
+    uni_bt_service_set_enabled(false);
+}
+
+// ============================================================================
+// 27. TEST(bt_bredr_duplicate_inquiry_and_timer_rearm_safety)
+// ============================================================================
+
+/**
+ * @brief Regression test verifying that duplicate `GAP_EVENT_INQUIRY_RESULT` events and
+ * re-entering `process_fsm_device_discovered()` while `inquiry_remote_name_timer` is active
+ * never double-add the timer (`btstack_assert(false)` crash).
+ */
+TEST(bt_bredr_duplicate_inquiry_and_timer_rearm_safety) {
+    reset_test_fixture();
+
+    uint8_t pkt[128];
+    bd_addr_t addr_gp = {0x44, 0x55, 0x66, 0x77, 0x88, 0x01};
+    uint32_t gamepad_cod = UNI_BT_COD_MAJOR_PERIPHERAL | UNI_BT_COD_MINOR_GAMEPAD;
+
+    // 1. First inquiry result WITHOUT an EIR name creates the device and arms `inquiry_remote_name_timer`.
+    uint16_t pkt_len = build_gap_inquiry_result_pkt(pkt, addr_gp, 0x01, gamepad_cod, 0x1234, 1, 215, 0, 0, 0, NULL);
+    uni_bt_packet_handler(HCI_EVENT_PACKET, 0, pkt, pkt_len);
+
+    uni_hid_device_t* d = uni_hid_device_get_instance_for_address(addr_gp);
+    ASSERT_NE(NULL, d);
+    EXPECT_EQ(UNI_BT_CONN_STATE_REMOTE_NAME_INQUIRED, uni_bt_conn_get_state(&d->conn));
+
+    int timer_hits = 0;
+    for (btstack_linked_item_t* it = btstack_run_loop_base_timers; it != NULL; it = it->next) {
+        if (it == (btstack_linked_item_t*)&d->inquiry_remote_name_timer) {
+            timer_hits++;
+        }
+    }
+    EXPECT_EQ(1, timer_hits);
+
+    // 2. Duplicate inquiry result for the same device while still discovering must return early
+    //    without re-entering the FSM or double-adding the timer.
+    uni_bt_conn_set_state(&d->conn, UNI_BT_CONN_STATE_DEVICE_DISCOVERED);
+    uni_bt_packet_handler(HCI_EVENT_PACKET, 0, pkt, pkt_len);
+    EXPECT_EQ(UNI_BT_CONN_STATE_DEVICE_DISCOVERED, uni_bt_conn_get_state(&d->conn));
+
+    // 3. Directly invoking `uni_bt_bredr_process_fsm(d)` in DEVICE_DISCOVERED while
+    //    `inquiry_remote_name_timer` is ALREADY linked must cleanly remove & re-add it once.
+    uni_bt_bredr_process_fsm(d);
+    EXPECT_EQ(UNI_BT_CONN_STATE_REMOTE_NAME_INQUIRED, uni_bt_conn_get_state(&d->conn));
+
+    timer_hits = 0;
+    for (btstack_linked_item_t* it = btstack_run_loop_base_timers; it != NULL; it = it->next) {
+        if (it == (btstack_linked_item_t*)&d->inquiry_remote_name_timer) {
+            timer_hits++;
+        }
+    }
+    EXPECT_EQ(1, timer_hits);
+
+    uni_hid_device_delete(d);
+}
+
+// ============================================================================
 // Main Test Runner
 // ============================================================================
 
@@ -4194,6 +4415,9 @@ int main(void) {
     RUN_TEST(bt_service_password_auth_gate_ac0e_and_session_lifecycle);
     RUN_TEST(bt_service_custom_mappings_ac0f_and_ac06_roundtrip);
     RUN_TEST(bt_service_allowed_hid_types_ac10_and_discovery_prefilter);
+    RUN_TEST(bt_allowlist_rejects_zero_addr_when_enforced);
+    RUN_TEST(bt_service_ignores_master_role_and_survives_deinit_with_pending_indication);
+    RUN_TEST(bt_bredr_duplicate_inquiry_and_timer_rearm_safety);
 
     return test_summary();
 }

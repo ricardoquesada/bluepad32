@@ -42,6 +42,10 @@ static void update_allowlist_to_property(void) {
 }
 
 static bool is_address_in_allowlist(bd_addr_t addr) {
+    // Reject the all-zero BD_ADDR since `zero_addr` is reserved as the empty-slot sentinel.
+    if (bd_addr_cmp(addr, zero_addr) == 0)
+        return false;
+
     for (size_t i = 0; i < ARRAY_SIZE(addr_allow_list); i++) {
         if (bd_addr_cmp(addr, addr_allow_list[i]) == 0)
             return true;

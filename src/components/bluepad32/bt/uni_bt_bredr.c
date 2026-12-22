@@ -69,6 +69,7 @@ static void process_fsm_device_discovered(uni_hid_device_t* d) {
     uni_bt_conn_set_state(&d->conn, UNI_BT_CONN_STATE_REMOTE_NAME_INQUIRED);
 
     // Some devices might not respond to the name request
+    btstack_run_loop_remove_timer(&d->inquiry_remote_name_timer);
     btstack_run_loop_set_timer(&d->inquiry_remote_name_timer, INQUIRY_REMOTE_NAME_TIMEOUT_MS);
     btstack_run_loop_set_timer_context(&d->inquiry_remote_name_timer, d);
     btstack_run_loop_set_timer_handler(&d->inquiry_remote_name_timer, &inquiry_remote_name_timeout_callback);
@@ -584,23 +585,24 @@ void uni_bt_bredr_on_gap_inquiry_result(uint16_t channel, const uint8_t* packet,
             return;
         }
         logi("Device already added, waiting (current state=0x%02x)...\n", d->conn.state);
-    } else {
-        // Device not found, create one.
-        d = uni_hid_device_create(addr);
-        if (d == NULL) {
-            loge("\nError: cannot create device, no more available slots\n");
-            return;
-        }
-        uni_bt_conn_set_state(&d->conn, UNI_BT_CONN_STATE_DEVICE_DISCOVERED);
-        uni_hid_device_set_cod(d, cod);
-        d->conn.page_scan_repetition_mode = page_scan_repetition_mode;
-        d->conn.clock_offset = clock_offset | UNI_BT_CLOCK_OFFSET_VALID;
-        d->conn.rssi = rssi;
+        return;
+    }
 
-        if (name_len > 0 && !uni_hid_device_has_name(d)) {
-            uni_hid_device_set_name(d, name_buffer);
-            uni_bt_conn_set_state(&d->conn, UNI_BT_CONN_STATE_REMOTE_NAME_FETCHED);
-        }
+    // Device not found, create one.
+    d = uni_hid_device_create(addr);
+    if (d == NULL) {
+        loge("\nError: cannot create device, no more available slots\n");
+        return;
+    }
+    uni_bt_conn_set_state(&d->conn, UNI_BT_CONN_STATE_DEVICE_DISCOVERED);
+    uni_hid_device_set_cod(d, cod);
+    d->conn.page_scan_repetition_mode = page_scan_repetition_mode;
+    d->conn.clock_offset = clock_offset | UNI_BT_CLOCK_OFFSET_VALID;
+    d->conn.rssi = rssi;
+
+    if (name_len > 0 && !uni_hid_device_has_name(d)) {
+        uni_hid_device_set_name(d, name_buffer);
+        uni_bt_conn_set_state(&d->conn, UNI_BT_CONN_STATE_REMOTE_NAME_FETCHED);
     }
     uni_bt_bredr_process_fsm(d);
 }

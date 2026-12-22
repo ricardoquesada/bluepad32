@@ -126,9 +126,11 @@ typedef struct {
     bool notification_enabled;
     bool service_changed_cccd_enabled;
     bool authenticated;
+    bool indication_pending;
     uint8_t service_changed_attempts;
     uint16_t value_handle;
     hci_con_handle_t connection_handle;
+    hci_con_handle_t indication_con_handle;
     btstack_timer_source_t service_changed_timer;
     btstack_context_callback_registration_t service_changed_indication_cb;
 } client_connection_t;
@@ -223,6 +225,48 @@ static void update_adv_and_scan_rsp(void) {
     }
 }
 
+// Sends a 4-byte GATT Service Changed (0x2A05) indication covering [0x0001, 0xFFFF]
+// when invoked by BTstack during ATT_SERVER_RUN_PHASE_2_INDICATIONS.
+static void send_service_changed_indication(void* context) {
+    client_connection_t* ctx = (client_connection_t*)context;
+    if (!ctx)
+        return;
+
+    hci_con_handle_t target_handle = ctx->indication_con_handle;
+    ctx->indication_pending = false;
+    ctx->indication_con_handle = HCI_CON_HANDLE_INVALID;
+
+    if (!service_initialized || ctx->connection_handle == HCI_CON_HANDLE_INVALID ||
+        ctx->connection_handle != target_handle || ctx->service_changed_cccd_enabled)
+        return;
+
+    static const uint8_t k_full_handle_range[4] = {0x01, 0x00, 0xff, 0xff};
+    uint8_t status =
+        att_server_indicate(ctx->connection_handle, ATT_CHARACTERISTIC_GATT_SERVICE_CHANGED_01_VALUE_HANDLE,
+                            k_full_handle_range, sizeof(k_full_handle_range));
+    logi("BLE Service: Sent Service Changed indication [0x0001..0xffff] to handle %#x (status=%#x)\n",
+         ctx->connection_handle, status);
+}
+
+// Resets non-linked session fields of `ctx` without zeroing `service_changed_indication_cb.item`
+// or `.callback`, which may still be linked in `hci_connection->att_server.indication_requests`
+// across `uni_bt_service_deinit()` / `uni_bt_service_init()`.
+static void reset_client_connection(client_connection_t* ctx) {
+    ctx->notification_enabled = false;
+    ctx->service_changed_cccd_enabled = false;
+    ctx->authenticated = false;
+    ctx->service_changed_attempts = 0;
+    ctx->value_handle = 0;
+    ctx->connection_handle = HCI_CON_HANDLE_INVALID;
+    ctx->service_changed_indication_cb.callback = &send_service_changed_indication;
+    ctx->service_changed_indication_cb.context = ctx;
+    if (ctx->indication_pending && ctx->indication_con_handle != HCI_CON_HANDLE_INVALID && is_hci_stack_ready() &&
+        hci_connection_for_handle(ctx->indication_con_handle) == NULL) {
+        ctx->indication_pending = false;
+        ctx->indication_con_handle = HCI_CON_HANDLE_INVALID;
+    }
+}
+
 // Lazily loads BLE service configuration from `uni_property` on first access.
 //
 // Why copy `UNI_PROPERTY_IDX_BLE_SERVICE_NAME` into `service_name` BEFORE reading
@@ -236,7 +280,8 @@ static void ensure_config_loaded(void) {
     config_loaded = true;
 
     for (int i = 0; i < MAX_NR_CLIENT_CONNECTIONS; i++) {
-        client_connections[i].connection_handle = HCI_CON_HANDLE_INVALID;
+        client_connections[i].indication_con_handle = HCI_CON_HANDLE_INVALID;
+        reset_client_connection(&client_connections[i]);
     }
 
     uni_property_value_t en_val = uni_property_get(UNI_PROPERTY_IDX_BLE_SERVICE_ENABLED);
@@ -311,7 +356,7 @@ static client_connection_t* connection_or_alloc_for_conn_handle(hci_con_handle_t
     ctx = connection_for_conn_handle(HCI_CON_HANDLE_INVALID);
     if (!ctx)
         return NULL;
-    memset(ctx, 0, sizeof(*ctx));
+    reset_client_connection(ctx);
     ctx->connection_handle = conn_handle;
     ctx->authenticated = !uni_bt_service_is_password_required();
     return ctx;
@@ -828,21 +873,6 @@ static uint16_t uni_att_read_callback(hci_con_handle_t conn_handle,
     return 0;
 }
 
-// Sends a 4-byte GATT Service Changed (0x2A05) indication covering [0x0001, 0xFFFF]
-// when invoked by BTstack during ATT_SERVER_RUN_PHASE_2_INDICATIONS.
-static void send_service_changed_indication(void* context) {
-    client_connection_t* ctx = (client_connection_t*)context;
-    if (!ctx || ctx->connection_handle == HCI_CON_HANDLE_INVALID || ctx->service_changed_cccd_enabled)
-        return;
-
-    static const uint8_t k_full_handle_range[4] = {0x01, 0x00, 0xff, 0xff};
-    uint8_t status =
-        att_server_indicate(ctx->connection_handle, ATT_CHARACTERISTIC_GATT_SERVICE_CHANGED_01_VALUE_HANDLE,
-                            k_full_handle_range, sizeof(k_full_handle_range));
-    logi("BLE Service: Sent Service Changed indication [0x0001..0xffff] to handle %#x (status=%#x)\n",
-         ctx->connection_handle, status);
-}
-
 // Timer callback that checks whether the connected central subscribed to the GATT Service
 // Changed CCCD (0x0007). If the central holds a stale pre-0x2A05 GATT cache (where service
 // 0x1801 ended at handle 0x0006), it discovers 0x2A05 at handle 0x0006 without subscribing
@@ -850,15 +880,29 @@ static void send_service_changed_indication(void* context) {
 // invalidate its cached GATT database and re-discover all services.
 static void service_changed_timer_handler(btstack_timer_source_t* ts) {
     client_connection_t* ctx = (client_connection_t*)btstack_run_loop_get_timer_context(ts);
-    if (!ctx || ctx->connection_handle == HCI_CON_HANDLE_INVALID || ctx->service_changed_cccd_enabled)
+    if (!service_initialized || !ctx || ctx->connection_handle == HCI_CON_HANDLE_INVALID ||
+        ctx->service_changed_cccd_enabled)
         return;
 
     if (!is_hci_stack_ready() || hci_connection_for_handle(ctx->connection_handle) == NULL)
         return;
 
-    ctx->service_changed_indication_cb.callback = &send_service_changed_indication;
-    ctx->service_changed_indication_cb.context = ctx;
-    att_server_request_to_send_indication(&ctx->service_changed_indication_cb, ctx->connection_handle);
+    if (ctx->indication_pending && ctx->indication_con_handle != HCI_CON_HANDLE_INVALID &&
+        hci_connection_for_handle(ctx->indication_con_handle) == NULL) {
+        ctx->indication_pending = false;
+        ctx->indication_con_handle = HCI_CON_HANDLE_INVALID;
+    }
+
+    if (!ctx->indication_pending) {
+        ctx->service_changed_indication_cb.callback = &send_service_changed_indication;
+        ctx->service_changed_indication_cb.context = ctx;
+        uint8_t status =
+            att_server_request_to_send_indication(&ctx->service_changed_indication_cb, ctx->connection_handle);
+        if (status == ERROR_CODE_SUCCESS) {
+            ctx->indication_pending = true;
+            ctx->indication_con_handle = ctx->connection_handle;
+        }
+    }
 
     ctx->service_changed_attempts++;
     if (ctx->service_changed_attempts < SERVICE_CHANGED_MAX_ATTEMPTS) {
@@ -902,11 +946,21 @@ static void uni_att_packet_handler(uint8_t packet_type, uint16_t channel, uint8_
         case ATT_EVENT_CONNECTED: {
             // Claim or reset the client slot for the newly connected central.
             hci_con_handle_t handle = att_event_connected_get_handle(packet);
+            // Ignore outgoing BLE controller connections where Bluepad32 is Central/Master so they
+            // never claim the sole peripheral GATT client slot or receive unsolicited 0x2A05 indications.
+            if (is_hci_stack_ready() && gap_get_role(handle) == HCI_ROLE_MASTER) {
+                logd("BLE Service: Ignoring central/master connection handle = %#x\n", handle);
+                break;
+            }
             ctx = connection_or_alloc_for_conn_handle(handle);
             if (!ctx)
                 break;
             if (is_hci_stack_ready()) {
                 btstack_run_loop_remove_timer(&ctx->service_changed_timer);
+            }
+            if (ctx->indication_con_handle == handle) {
+                ctx->indication_pending = false;
+                ctx->indication_con_handle = HCI_CON_HANDLE_INVALID;
             }
             ctx->notification_enabled = false;
             ctx->service_changed_cccd_enabled = false;
@@ -930,18 +984,23 @@ static void uni_att_packet_handler(uint8_t packet_type, uint16_t channel, uint8_
             break;
         case ATT_EVENT_HANDLE_VALUE_INDICATION_COMPLETE:
             break;
-        case ATT_EVENT_DISCONNECTED:
-            ctx = connection_for_conn_handle(att_event_disconnected_get_handle(packet));
+        case ATT_EVENT_DISCONNECTED: {
+            hci_con_handle_t handle = att_event_disconnected_get_handle(packet);
+            ctx = connection_for_conn_handle(handle);
             if (!ctx)
                 break;
             logi("BLE Service: client disconnected, handle = %#x\n", ctx->connection_handle);
             if (is_hci_stack_ready()) {
                 btstack_run_loop_remove_timer(&ctx->service_changed_timer);
             }
-            memset(ctx, 0, sizeof(*ctx));
-            ctx->connection_handle = HCI_CON_HANDLE_INVALID;
+            if (ctx->indication_con_handle == handle) {
+                ctx->indication_pending = false;
+                ctx->indication_con_handle = HCI_CON_HANDLE_INVALID;
+            }
+            reset_client_connection(ctx);
             notification_device_idx = 0;
             break;
+        }
         case HCI_EVENT_DISCONNECTION_COMPLETE:
             // Handled via ATT_EVENT_DISCONNECTED.
             break;
@@ -964,9 +1023,8 @@ static void uni_att_packet_handler(uint8_t packet_type, uint16_t channel, uint8_
 void uni_bt_service_deinit(void) {
     service_initialized = false;
     cancel_all_service_changed_timers();
-    memset(&client_connections, 0, sizeof(client_connections));
     for (int i = 0; i < MAX_NR_CLIENT_CONNECTIONS; i++) {
-        client_connections[i].connection_handle = HCI_CON_HANDLE_INVALID;
+        reset_client_connection(&client_connections[i]);
     }
     notification_device_idx = 0;
     att_server_deinit();
@@ -997,9 +1055,9 @@ void uni_bt_service_init(void) {
     bd_addr_t null_addr = {0};
 
     cancel_all_service_changed_timers();
-    memset(&client_connections, 0, sizeof(client_connections));
-    for (int i = 0; i < MAX_NR_CLIENT_CONNECTIONS; i++)
-        client_connections[i].connection_handle = HCI_CON_HANDLE_INVALID;
+    for (int i = 0; i < MAX_NR_CLIENT_CONNECTIONS; i++) {
+        reset_client_connection(&client_connections[i]);
+    }
     notification_device_idx = 0;
 
     for (int i = 0; i < CONFIG_BLUEPAD32_MAX_DEVICES; i++) {
