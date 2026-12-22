@@ -77,70 +77,100 @@ void uni_hid_parse_input_report(struct uni_hid_device_s* d, const uint8_t* repor
 // Converts a possible value between (0, x) to (-x/2, x/2), and normalizes it
 // between -512 and 511.
 int32_t uni_hid_parser_process_axis(const hid_globals_t* globals, uint32_t value) {
-    int32_t max = globals->logical_maximum;
-    int32_t min = globals->logical_minimum;
+    int64_t max = globals->logical_maximum;
+    int64_t min = globals->logical_minimum;
 
     // Amazon Fire 1st Gen reports max value as unsigned (0xff == 255) but the
     // spec says they are signed. So the parser correctly treats it as -1 (0xff).
     if (max == -1) {
-        max = (1 << globals->report_size) - 1;
+        if (globals->report_size == 0 || globals->report_size > 32) {
+            loge("uni_hid_parser_process_axis: invalid report_size=%u\n", (unsigned int)globals->report_size);
+            return 0;
+        }
+        max = ((int64_t)1 << globals->report_size) - 1;
     }
 
     // Get the range: how big can be the number.
     // Guard against malformed HID descriptors where logical_minimum > logical_maximum
     // (range <= 0) to prevent division-by-zero traps.
-    int32_t range = (max - min) + 1;
+    int64_t range = (max - min) + 1;
     if (range <= 0) {
-        loge("uni_hid_parser_process_axis: invalid range (%d) for min=%d, max=%d\n", range, min, max);
+        loge("uni_hid_parser_process_axis: invalid range for min=%d, max=%d\n", (int)globals->logical_minimum,
+             (int)globals->logical_maximum);
         return 0;
     }
 
+    // Interpret `value` as signed when logical_minimum < 0, and unsigned otherwise so
+    // unsigned 32-bit ranges (e.g. 0..0xffffffff) are not mis-sign-extended.
+    int64_t val = (min < 0) ? (int64_t)(int32_t)value : (int64_t)value;
+
     // First, we "center" the value, meaning that 0 is when the axis is not used.
-    // Cast `value` to signed int32_t so signed HID inputs (e.g. -128..127) are not
-    // promoted to unsigned arithmetic.
-    int32_t centered = (int32_t)value - range / 2 - min;
+    int64_t centered = val - (range / 2) - min;
 
-    // Then we normalize between -512 and 511
-    int32_t normalized = centered * AXIS_NORMALIZE_RANGE / range;
-    logd("original = %d, centered = %d, normalized = %d (range = %d, min=%d, max=%d)\n", value, centered, normalized,
-         range, min, max);
+    // Then we normalize between -512 and 511 in 64-bit arithmetic to avoid signed overflow.
+    int64_t normalized = (centered * AXIS_NORMALIZE_RANGE) / range;
+    if (normalized < INT32_MIN)
+        normalized = INT32_MIN;
+    else if (normalized > INT32_MAX)
+        normalized = INT32_MAX;
 
-    return normalized;
+    logd("original = %u, centered = %d, normalized = %d (min=%d, max=%d)\n", (unsigned int)value, (int)centered,
+         (int)normalized, (int)globals->logical_minimum, (int)globals->logical_maximum);
+
+    return (int32_t)normalized;
 }
 
 // Converts a possible value between (min, max) to (0, 1023)
 int32_t uni_hid_parser_process_pedal(const hid_globals_t* globals, uint32_t value) {
-    int32_t max = globals->logical_maximum;
-    int32_t min = globals->logical_minimum;
+    int64_t max = globals->logical_maximum;
+    int64_t min = globals->logical_minimum;
 
     // Amazon Fire 1st Gen reports max value as unsigned (0xff == 255), but the
     // spec says they are signed. So the parser correctly treats it as -1 (0xff).
     if (max == -1) {
-        max = (1 << globals->report_size) - 1;
+        if (globals->report_size == 0 || globals->report_size > 32) {
+            loge("uni_hid_parser_process_pedal: invalid report_size=%u\n", (unsigned int)globals->report_size);
+            return 0;
+        }
+        max = ((int64_t)1 << globals->report_size) - 1;
     }
 
     // Get the range: how big can be the number.
     // Guard against range <= 0 to avoid division-by-zero on broken descriptors.
-    int32_t range = (max - min) + 1;
+    int64_t range = (max - min) + 1;
     if (range <= 0) {
-        loge("uni_hid_parser_process_pedal: invalid range (%d) for min=%d, max=%d\n", range, min, max);
+        loge("uni_hid_parser_process_pedal: invalid range for min=%d, max=%d\n", (int)globals->logical_minimum,
+             (int)globals->logical_maximum);
         return 0;
     }
-    // Subtract `min` from the signed `(int32_t)value` so pedals reporting signed
-    // ranges (such as [-128, 127]) normalize cleanly into [0, 1023].
-    int32_t normalized = ((int32_t)value - min) * AXIS_NORMALIZE_RANGE / range;
-    logd("original = %d, normalized = %d (range = %d, min=%d, max=%d)\n", value, normalized, range, min, max);
 
-    return normalized;
+    // Subtract `min` in 64-bit signed arithmetic so pedals reporting signed ranges
+    // (such as [-128, 127]) or wide 32-bit ranges normalize cleanly into [0, 1023] without overflow.
+    int64_t val = (min < 0) ? (int64_t)(int32_t)value : (int64_t)value;
+    int64_t normalized = ((val - min) * AXIS_NORMALIZE_RANGE) / range;
+    if (normalized < INT32_MIN)
+        normalized = INT32_MIN;
+    else if (normalized > INT32_MAX)
+        normalized = INT32_MAX;
+
+    logd("original = %u, normalized = %d (min=%d, max=%d)\n", (unsigned int)value, (int)normalized,
+         (int)globals->logical_minimum, (int)globals->logical_maximum);
+
+    return (int32_t)normalized;
 }
 
 uint8_t uni_hid_parser_process_hat(const hid_globals_t* globals, uint32_t value) {
-    int32_t v = (int32_t)value;
+    int64_t min = globals->logical_minimum;
+    int64_t max = globals->logical_maximum;
+    int64_t v = (min < 0) ? (int64_t)(int32_t)value : (int64_t)value;
     // Assumes if value is outside valid range, then it is a "null value"
-    if (v < globals->logical_minimum || v > globals->logical_maximum)
+    if (v < min || v > max)
         return 0xff;
     // 0 should be the first value for hat, meaning that 0 is the "up" position.
-    return v - globals->logical_minimum;
+    int64_t diff = v - min;
+    if (diff > 0xff)
+        return 0xff;
+    return (uint8_t)diff;
 }
 
 void uni_hid_parser_process_dpad(uint16_t usage, uint32_t value, uint8_t* dpad) {

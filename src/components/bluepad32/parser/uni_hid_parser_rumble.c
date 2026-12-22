@@ -17,11 +17,21 @@ static void on_rumble_duration_expired(btstack_timer_source_t* ts);
 static void rumble_stop_now(struct uni_hid_device_s* d) {
     d->rumble.state = UNI_RUMBLE_STATE_DISABLED;
     if (d->rumble.stop_fn == NULL) {
+        d->rumble.hw_active = false;
+        d->rumble.ble_retries = 0;
         return;
     }
 
     uni_rumble_result_t res = d->rumble.stop_fn(d);
     if (res == UNI_RUMBLE_RETRY_BLE) {
+        if (d->rumble.ble_retries >= UNI_RUMBLE_BLE_MAX_RETRIES) {
+            loge("Rumble: max BLE stop retries (%d) reached, giving up\n", UNI_RUMBLE_BLE_MAX_RETRIES);
+            d->rumble.hw_active = false;
+            d->rumble.ble_retries = 0;
+            d->rumble.state = UNI_RUMBLE_STATE_DISABLED;
+            return;
+        }
+        d->rumble.ble_retries++;
         // Explicitly bind .process and .context = d before arming the 50ms BLE stop retry timer
         // in case timer_duration was never previously armed on this device slot.
         btstack_run_loop_remove_timer(&d->rumble.timer_duration);
@@ -30,21 +40,31 @@ static void rumble_stop_now(struct uni_hid_device_s* d) {
         d->rumble.state = UNI_RUMBLE_STATE_IN_PROGRESS;
         btstack_run_loop_set_timer(&d->rumble.timer_duration, UNI_RUMBLE_BLE_RETRY_MS);
         btstack_run_loop_add_timer(&d->rumble.timer_duration);
+        return;
     }
+
+    d->rumble.hw_active = false;
+    d->rumble.ble_retries = 0;
 }
 
 static void rumble_start_now(struct uni_hid_device_s* d) {
     if (d->rumble.duration_ms == 0) {
-        if (d->rumble.state == UNI_RUMBLE_STATE_IN_PROGRESS) {
+        if (d->rumble.hw_active) {
             rumble_stop_now(d);
         } else {
             d->rumble.state = UNI_RUMBLE_STATE_DISABLED;
+            d->rumble.ble_retries = 0;
         }
         return;
     }
 
     if (d->rumble.start_fn == NULL) {
-        d->rumble.state = UNI_RUMBLE_STATE_DISABLED;
+        if (d->rumble.hw_active) {
+            rumble_stop_now(d);
+        } else {
+            d->rumble.state = UNI_RUMBLE_STATE_DISABLED;
+            d->rumble.ble_retries = 0;
+        }
         return;
     }
 
@@ -52,6 +72,8 @@ static void rumble_start_now(struct uni_hid_device_s* d) {
                                                  d->rumble.trigger_left, d->rumble.trigger_right);
     switch (res) {
         case UNI_RUMBLE_OK:
+            d->rumble.hw_active = true;
+            d->rumble.ble_retries = 0;
             btstack_run_loop_remove_timer(&d->rumble.timer_duration);
             d->rumble.timer_duration.process = &on_rumble_duration_expired;
             d->rumble.timer_duration.context = d;
@@ -60,6 +82,14 @@ static void rumble_start_now(struct uni_hid_device_s* d) {
             btstack_run_loop_add_timer(&d->rumble.timer_duration);
             break;
         case UNI_RUMBLE_RETRY_BLE:
+            if (d->rumble.ble_retries >= UNI_RUMBLE_BLE_MAX_RETRIES) {
+                loge("Rumble: max BLE start retries (%d) reached, giving up\n", UNI_RUMBLE_BLE_MAX_RETRIES);
+                d->rumble.hw_active = false;
+                d->rumble.ble_retries = 0;
+                d->rumble.state = UNI_RUMBLE_STATE_DISABLED;
+                break;
+            }
+            d->rumble.ble_retries++;
             // Explicitly bind .process and .context = d here as well: when start_delay_ms == 0,
             // timer_delayed_start was bypassed and its context/handler would otherwise be NULL
             // when the 50ms BLE retry expires (fixes Latent Bug 2B).
@@ -72,6 +102,7 @@ static void rumble_start_now(struct uni_hid_device_s* d) {
             break;
         case UNI_RUMBLE_ERR:
         default:
+            d->rumble.ble_retries = 0;
             d->rumble.state = UNI_RUMBLE_STATE_DISABLED;
             break;
     }
@@ -102,6 +133,8 @@ void uni_hid_parser_rumble_stop_timers(struct uni_hid_device_s* d) {
     btstack_run_loop_remove_timer(&d->rumble.timer_delayed_start);
     btstack_run_loop_remove_timer(&d->rumble.timer_duration);
     d->rumble.state = UNI_RUMBLE_STATE_DISABLED;
+    d->rumble.hw_active = false;
+    d->rumble.ble_retries = 0;
 }
 
 void uni_hid_parser_rumble_init(struct uni_hid_device_s* d,
@@ -120,7 +153,7 @@ bool uni_hid_parser_rumble_is_in_progress(const struct uni_hid_device_s* d) {
     if (d == NULL) {
         return false;
     }
-    return d->rumble.state == UNI_RUMBLE_STATE_IN_PROGRESS;
+    return d->rumble.hw_active;
 }
 
 void uni_hid_parser_rumble_play_dual(struct uni_hid_device_s* d,
@@ -170,6 +203,7 @@ void uni_hid_parser_rumble_play_quad(struct uni_hid_device_s* d,
 
     // Persist duration and actuator magnitudes before attempting an immediate send so that
     // a 50ms BLE retry (UNI_RUMBLE_RETRY_BLE) preserves them (Fixes B4 / Latent Bug 2A).
+    d->rumble.ble_retries = 0;
     d->rumble.duration_ms = duration_ms;
     d->rumble.weak_magnitude = weak_magnitude;
     d->rumble.strong_magnitude = strong_magnitude;
@@ -178,12 +212,11 @@ void uni_hid_parser_rumble_play_quad(struct uni_hid_device_s* d,
 
     if (start_delay_ms == 0) {
         if (duration_ms == 0) {
-            if (prev_state == UNI_RUMBLE_STATE_IN_PROGRESS) {
+            if (d->rumble.hw_active) {
                 rumble_stop_now(d);
             } else {
-                // If prev_state was DELAYED, the timer was already disarmed above and the hardware
-                // motors have not started yet; transition directly to DISABLED without sending an
-                // unnecessary stop report (fixes B4 assertion crash in DS4/Switch and stuck state in DS3/Wii/PSMove).
+                // Motors are not active on hardware; transition directly to DISABLED without sending
+                // an unnecessary stop report (fixes B4 assertion crash in DS4/Switch and stuck state).
                 d->rumble.state = UNI_RUMBLE_STATE_DISABLED;
             }
             return;

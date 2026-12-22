@@ -30,6 +30,9 @@ extern "C" {
 /** @brief Delay in milliseconds before retrying a busy BLE GATT rumble write. */
 #define UNI_RUMBLE_BLE_RETRY_MS 50
 
+/** @brief Maximum consecutive BLE GATT retries before giving up on a rumble command. */
+#define UNI_RUMBLE_BLE_MAX_RETRIES 10
+
 // Forward declarations
 struct uni_hid_device_s;
 
@@ -91,6 +94,8 @@ typedef struct {
     btstack_timer_source_t timer_duration;      /**< Timer tracking active rumble duration or BLE stop retry. */
     btstack_timer_source_t timer_delayed_start; /**< Timer tracking delayed start or BLE start retry. */
     uni_rumble_state_t state;                   /**< Current rumble state machine state. */
+    bool hw_active;                             /**< True while hardware motors are actively vibrating. */
+    uint8_t ble_retries;                        /**< Consecutive BLE retry counter for the current command. */
     uint16_t duration_ms;                       /**< Requested rumble duration in milliseconds. */
     uint8_t weak_magnitude;                     /**< Cached weak motor magnitude for delayed start / BLE retry. */
     uint8_t strong_magnitude;                   /**< Cached strong motor magnitude for delayed start / BLE retry. */

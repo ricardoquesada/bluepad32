@@ -654,6 +654,49 @@ TEST(joystick_converters) {
     printf("PASS\n");
 }
 
+TEST(hid_parser_report_size_and_int64_overflow_guards) {
+    printf("Testing HID parser report_size and int64 overflow guards...\n");
+    hid_globals_t globals = {0};
+
+    // 1. Invalid report_size (0, 33, 64) when logical_maximum == -1 must return 0 without shift UB.
+    globals.logical_minimum = 0;
+    globals.logical_maximum = -1;
+    globals.report_size = 0;
+    EXPECT_EQ(uni_hid_parser_process_axis(&globals, 128), 0);
+    EXPECT_EQ(uni_hid_parser_process_pedal(&globals, 128), 0);
+
+    globals.report_size = 33;
+    EXPECT_EQ(uni_hid_parser_process_axis(&globals, 128), 0);
+    EXPECT_EQ(uni_hid_parser_process_pedal(&globals, 128), 0);
+
+    globals.report_size = 64;
+    EXPECT_EQ(uni_hid_parser_process_axis(&globals, 128), 0);
+    EXPECT_EQ(uni_hid_parser_process_pedal(&globals, 128), 0);
+
+    // 2. Valid 32-bit unsigned range (logical_maximum == -1, report_size == 32) without signed shift UB.
+    globals.report_size = 32;
+    EXPECT_EQ(uni_hid_parser_process_axis(&globals, 0), -512);
+    EXPECT_EQ(uni_hid_parser_process_axis(&globals, 0x80000000u), 0);
+    EXPECT_EQ(uni_hid_parser_process_axis(&globals, 0xffffffffu), 511);
+    EXPECT_EQ(uni_hid_parser_process_pedal(&globals, 0), 0);
+    EXPECT_EQ(uni_hid_parser_process_pedal(&globals, 0x80000000u), 512);
+    EXPECT_EQ(uni_hid_parser_process_pedal(&globals, 0xffffffffu), 1023);
+
+    // 3. Full signed 32-bit range (INT32_MIN..INT32_MAX) without int32 overflow in axis/pedal/hat.
+    globals.logical_minimum = INT32_MIN;
+    globals.logical_maximum = INT32_MAX;
+    globals.report_size = 32;
+    EXPECT_EQ(uni_hid_parser_process_axis(&globals, (uint32_t)INT32_MIN), -512);
+    EXPECT_EQ(uni_hid_parser_process_axis(&globals, 0), 0);
+    EXPECT_EQ(uni_hid_parser_process_axis(&globals, (uint32_t)INT32_MAX), 511);
+    EXPECT_EQ(uni_hid_parser_process_pedal(&globals, (uint32_t)INT32_MIN), 0);
+    EXPECT_EQ(uni_hid_parser_process_pedal(&globals, 0), 512);
+    EXPECT_EQ(uni_hid_parser_process_pedal(&globals, (uint32_t)INT32_MAX), 1023);
+    EXPECT_EQ(uni_hid_parser_process_hat(&globals, (uint32_t)INT32_MAX), 0xff);
+    EXPECT_EQ(uni_hid_parser_process_hat(&globals, (uint32_t)INT32_MIN), 0);
+    printf("PASS\n");
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -675,6 +718,7 @@ int main(int argc, char** argv) {
     RUN_TEST(ds5_adaptive_triggers);
     RUN_TEST(gamepad_remap);
     RUN_TEST(joystick_converters);
+    RUN_TEST(hid_parser_report_size_and_int64_overflow_guards);
 
     return test_summary();
 }
